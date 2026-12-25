@@ -9,6 +9,7 @@ from typing import ClassVar
 
 from qgis.core import (
     QgsProcessingAlgorithm,
+    QgsProcessingException,
     QgsProcessingParameterEnum,
     QgsProcessingParameterField,
     QgsProcessingParameterNumber,
@@ -21,10 +22,9 @@ from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtGui import QIcon
 
 from dzetsaka.infrastructure.geo.vector_split import split_vector_stratified
-from dzetsaka.logging import show_error_dialog
+from dzetsaka.qgis.layer_sources import vector_layer_source
 from dzetsaka.qgis.logging import QgisLogger
 from dzetsaka.qgis.processing import metadata_helpers
-from dzetsaka.scripts.function_dataraster import get_layer_source_path
 
 plugin_path = os.path.abspath(os.path.join(os.path.dirname(__file__), *([".."] * 7)))
 
@@ -70,7 +70,7 @@ class SplitTrain(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterField(
                 self.INPUT_COLUMN,
-                "Field (column must have classification number (e.g. '1' forest, '2' water...))",
+                "Class field: names (forest, water...) or numbers above 0",
                 parentLayerParameterName=self.INPUT_LAYER,
                 optional=False,
             ),
@@ -136,7 +136,7 @@ class SplitTrain(QgsProcessingAlgorithm):
                 # Call new scikit-learn based splitting function
                 if use_percent:
                     train_path, valid_path = split_vector_stratified(
-                        vector_path=get_layer_source_path(INPUT_LAYER),
+                        vector_path=vector_layer_source(INPUT_LAYER),
                         class_field=str(INPUT_COLUMN[0]),
                         train_percent=train_value,
                         train_output=OUTPUT_TRAIN,
@@ -146,21 +146,11 @@ class SplitTrain(QgsProcessingAlgorithm):
                 else:
                     # For count mode, we need total features to calculate train count
                     # Let's read the total count first
-                    try:
-                        from osgeo import ogr
-                    except ImportError:
-                        import ogr  # type: ignore[no-redef]
-
-                    ds = ogr.Open(get_layer_source_path(INPUT_LAYER))
-                    if ds is None:
-                        raise RuntimeError("Unable to open input vector layer")
-                    lyr = ds.GetLayer()
-                    total_features = lyr.GetFeatureCount()
-                    ds = None
+                    total_features = INPUT_LAYER.featureCount()
 
                     train_count = max(1, total_features - VALUE)
                     train_path, valid_path = split_vector_stratified(
-                        vector_path=get_layer_source_path(INPUT_LAYER),
+                        vector_path=vector_layer_source(INPUT_LAYER),
                         class_field=str(INPUT_COLUMN[0]),
                         train_percent=train_count,
                         train_output=OUTPUT_TRAIN,
@@ -176,19 +166,17 @@ class SplitTrain(QgsProcessingAlgorithm):
                     self.OUTPUT_VALIDATION: OUTPUT_VALIDATION,
                 }
 
-            except ImportError:
-                error_msg = "scikit-learn is required for train/test splitting. Install with: pip install scikit-learn"
-                feedback.reportError(error_msg)
-                log.error(error_msg)
-                show_error_dialog("dzetsaka Split Train/Validation Error", error_msg)
-                return {}
+            except ImportError as e:
+                raise QgsProcessingException(
+                    "scikit-learn is required for train/test splitting. Install with: pip install scikit-learn"
+                ) from e
 
+        except QgsProcessingException:
+            raise
         except Exception as e:
-            error_msg = f"Split train/validation failed: {e!s}"
-            feedback.reportError(error_msg)
+            # Raising is what marks the tool as failed; an empty result would look like a success.
             log.exception("Split train/validation algorithm failed", e)
-            show_error_dialog("dzetsaka Split Train/Validation Error", error_msg)
-            return {}
+            raise QgsProcessingException(f"Split train/validation failed: {e!s}") from e
 
     def tr(self, string):
         """Translate string using Qt's translation system."""

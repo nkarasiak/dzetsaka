@@ -135,3 +135,13 @@ def test_stratified_split_rejects_singleton_class() -> None:
         assert "least populated class" in str(exc)
 
     assert raised is True
+
+
+def test_number_text_classes():
+    """Names are numbered alphabetically; numbers written as text are left alone."""
+    number = _reload_vector_split().number_text_classes
+    assert number(["water", "Forest", "water ", ""]) == {"Forest": 1, "water": 2}
+    assert number(["1", "02", "3.0"]) == {}
+    assert number(["1", "nan"]) == {"1": 1, "nan": 2}
+    assert number(["1.5", "70000", "-1"]) == {"-1": 1, "1.5": 2, "70000": 3}
+    assert number([]) == {}

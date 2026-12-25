@@ -17,6 +17,7 @@ from dzetsaka import classifier_config
 from dzetsaka.application.use_cases.classify_raster import run_classification
 from dzetsaka.application.use_cases.train_model import run_training
 from dzetsaka.scripts.classification_pipeline import (
+    InputDataError,
     OptunaOptimizationError,
     PolygonCoverageInsufficientError,
 )
@@ -188,6 +189,15 @@ class TaskFeedbackAdapter:
         self._last_text = ""
         self._current_stage = None
         self._stage_progress = 0
+        self._range = (0.0, 100.0)
+
+    def set_range(self, start, end):
+        """Map the 0-100 % of the next step onto ``start``-``end`` of the whole task."""
+        self._range = (float(start), float(end))
+
+    def isCanceled(self):
+        """Let long steps stop early when the user cancels the task."""
+        return self.task.isCanceled()
 
     def setProgress(self, value):
         """Set progress value.
@@ -198,10 +208,12 @@ class TaskFeedbackAdapter:
             Progress value (0-100)
 
         """
+        start, end = self._range
+        value = start + (end - start) * float(value) / 100.0
         with contextlib.suppress(Exception):
-            self.task.setProgress(float(value))
+            self.task.setProgress(value)
             if self.enhanced_widget:
-                self.enhanced_widget.set_progress(float(value), 100)
+                self.enhanced_widget.set_progress(value, 100)
 
     def setProgressText(self, text):
         """Set progress text and parse for stage/sub-task information.
@@ -395,11 +407,13 @@ class ClassificationTask(QgsTask):
         self.enhanced_widget = enhanced_widget
         self.error_title = ""
         self.error_message = ""
+        self.user_error = False  # the inputs need a fix; not a bug to report
         self.status_message = ""
 
-    def _set_error(self, title: str, message: str) -> None:
+    def _set_error(self, title: str, message: str, user_error: bool = False) -> None:
         self.error_title = title
         self.error_message = message
+        self.user_error = user_error
 
     def run(self) -> bool:
         """Execute training and/or classification in the background task.
@@ -422,6 +436,7 @@ class ClassificationTask(QgsTask):
             if self.do_training:
                 self.status_message = f"Training {classifier_name}..."
                 self.setProgress(1)
+                feedback.set_range(0, PROGRESS_STAGES["classifying"]["start"])
 
                 if self.enhanced_widget:
                     self.enhanced_widget.set_main_task(f"Training {classifier_name}...")
@@ -447,7 +462,7 @@ class ClassificationTask(QgsTask):
                 if self.isCanceled():
                     return False
 
-                if not self.model_path or not os.path.exists(self.model_path):
+                if not self.model_path or not os.path.exists(self.model_path) or not os.path.getsize(self.model_path):
                     self._set_error(
                         "dzetsaka Training Error",
                         (
@@ -462,8 +477,8 @@ class ClassificationTask(QgsTask):
             if self.isCanceled():
                 return False
 
-            self.status_message = f"Running inference with {classifier_name}..."
-            self.setProgress(max(self.progress(), PROGRESS_STAGES["classifying"]["start"]))
+            self.status_message = "Classifying the image..."
+            feedback.set_range(PROGRESS_STAGES["classifying"]["start"] if self.do_training else 0, 100)
 
             if self.enhanced_widget:
                 self.enhanced_widget.set_main_task("Classifying raster...")
@@ -482,6 +497,8 @@ class ClassificationTask(QgsTask):
                 nodata=self.nodata,
                 feedback=feedback,
             )
+            if self.isCanceled():
+                return False
             if prediction_result is None:
                 self._set_error(
                     "dzetsaka Classification Error",
@@ -498,6 +515,10 @@ class ClassificationTask(QgsTask):
                 self.enhanced_widget.set_progress(100, 100, "Complete!")
 
             return True
+        except InputDataError as exc:
+            QgsMessageLog.logMessage(str(exc), "Dzetsaka", Qgis.Warning)
+            self._set_error("dzetsaka: check your data", str(exc), user_error=True)
+            return False
         except OptunaOptimizationError as exc:
             error_message = str(exc)
             QgsMessageLog.logMessage(
@@ -505,7 +526,7 @@ class ClassificationTask(QgsTask):
                 "Dzetsaka",
                 Qgis.Warning,
             )
-            self._set_error("dzetsaka Optuna Optimization Failed", error_message)
+            self._set_error("dzetsaka Optuna Optimization Failed", error_message, user_error=True)
             return False
 
         except PolygonCoverageInsufficientError as exc:
@@ -515,7 +536,7 @@ class ClassificationTask(QgsTask):
                 "Dzetsaka",
                 Qgis.Warning,
             )
-            self._set_error("dzetsaka Spatial CV Error", error_message)
+            self._set_error("dzetsaka Spatial CV Error", error_message, user_error=True)
             return False
 
         except Exception as exc:

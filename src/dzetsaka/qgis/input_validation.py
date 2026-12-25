@@ -4,7 +4,18 @@ from __future__ import annotations
 
 import os
 
+from osgeo import gdal
 from qgis.PyQt.QtWidgets import QMessageBox
+
+
+def _raster_can_be_opened(path: str) -> bool:
+    """Accept every source GDAL reads, such as ``GPKG:file.gpkg:table`` or ``/vsizip/...``."""
+    if os.path.exists(path):
+        return True
+    try:
+        return gdal.Open(path) is not None
+    except RuntimeError:  # raised instead of None when GDAL exceptions are enabled
+        return False
 
 
 def validate_classification_request(
@@ -29,7 +40,7 @@ def validate_classification_request(
         errors.append("Raster to classify is required.")
     else:
         raster_fs_path = raster_path.split("|")[0]
-        if raster_fs_path and not os.path.exists(raster_fs_path):
+        if raster_fs_path and not _raster_can_be_opened(raster_fs_path):
             errors.append(f"Raster to classify was not found: {raster_fs_path}")
 
     if do_training:

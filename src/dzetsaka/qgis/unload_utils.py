@@ -24,6 +24,12 @@ def unload_plugin(plugin) -> None:
         dock.setParent(None)
         dock.deleteLater()
 
+    if plugin.batch_dialog is not None:
+        with contextlib.suppress(RuntimeError):
+            plugin.batch_dialog.stop()
+            plugin.batch_dialog.close()
+        plugin.batch_dialog = None
+
     # Disconnect toolbar action signal
     if plugin.dashboard_toolbar_action is not None:
         with contextlib.suppress(TypeError, RuntimeError):

@@ -24,6 +24,105 @@ def _get_ogr():
     return OGR_BACKEND or _DEFAULT_OGR
 
 
+def open_vector_layer(source: str):
+    """Open a vector source and return ``(dataset, layer)``.
+
+    ``source`` is a file path, optionally followed by the options QGIS adds to layer URIs:
+    ``path.gpkg|layername=training``, ``|layerid=2`` or ``|subset="Class" > 0``.
+    Keep a reference to the dataset for as long as the layer is used.
+
+    Raises
+    ------
+    RuntimeError
+        If the file or the layer cannot be opened.
+
+    """
+    # The subset comes last and may itself contain "|"
+    head, _, subset = str(source).partition("|subset=")
+    path, *parts = head.split("|")
+    options = {key.lower(): value for key, _, value in (part.partition("=") for part in parts)}
+
+    dataset = _get_ogr().Open(path)
+    if dataset is None:
+        raise RuntimeError(f"Cannot open vector file: {path}")
+    if options.get("layername"):
+        layer = dataset.GetLayerByName(options["layername"])
+    elif options.get("layerid"):
+        layer = dataset.GetLayer(int(options["layerid"]))
+    else:
+        layer = dataset.GetLayer()
+    if layer is None:
+        raise RuntimeError(f"Layer not found in {source}")
+    if subset:
+        layer.SetAttributeFilter(subset)
+    return dataset, layer
+
+
+def number_text_classes(names) -> dict[str, int]:
+    """Give a number to each class name, from 1, in alphabetical order.
+
+    Returns an empty dict when every name is a class number written as text ("1", "2"...):
+    those are used as they are.
+    """
+    names = {str(name).strip() for name in names} - {""}
+
+    def is_class_number(name):
+        try:
+            return float(name).is_integer() and 0 <= float(name) <= 65535
+        except (ValueError, OverflowError):
+            return False
+
+    if all(is_class_number(name) for name in names):
+        return {}
+    return {name: number for number, name in enumerate(sorted(names, key=lambda n: (n.casefold(), n)), start=1)}
+
+
+def read_text_classes(sources: list[str], class_field: str) -> dict[str, int]:
+    """Return the number of each class name of a text field, or an empty dict if it holds numbers.
+
+    Several sources (training and validation data) share one numbering.
+    """
+    names: set[str] = set()
+    is_text = []
+    for source in sources:
+        dataset, layer = open_vector_layer(source)
+        index = layer.GetLayerDefn().GetFieldIndex(class_field)
+        if index < 0:
+            raise RuntimeError(f"Field '{class_field}' not found in {source}")
+        text = layer.GetLayerDefn().GetFieldDefn(index).GetTypeName() == "String"
+        if text:
+            names.update(feature.GetField(index) or "" for feature in layer)
+        is_text.append(text)
+        del layer, dataset
+
+    numbers = number_text_classes(names)
+    if numbers and not all(is_text):
+        raise RuntimeError(f"The '{class_field}' field holds names in one layer and numbers in the other.")
+    return numbers
+
+
+def write_class_numbers(source: str, class_field: str, class_numbers: dict[str, int], output: str) -> None:
+    """Copy the features that have a class to a GeoPackage, with the class number in ``class_number``."""
+    dataset, layer = open_vector_layer(source)
+    index = layer.GetLayerDefn().GetFieldIndex(class_field)
+    out_dataset = _get_ogr().GetDriverByName("GPKG").CreateDataSource(output)
+    out_layer = out_dataset.CreateLayer("classes", layer.GetSpatialRef(), layer.GetGeomType())
+    out_layer.CreateField(ogr.FieldDefn("class_number", ogr.OFTInteger))
+    out_layer.StartTransaction()
+    for feature in layer:
+        number = class_numbers.get((feature.GetField(index) or "").strip())
+        geometry = feature.GetGeometryRef()
+        if number is None or geometry is None:
+            continue
+        copy = ogr.Feature(out_layer.GetLayerDefn())
+        copy.SetGeometry(geometry)
+        copy.SetField("class_number", number)
+        out_layer.CreateFeature(copy)
+        copy = None
+    out_layer.CommitTransaction()
+    del out_layer, out_dataset, layer, dataset
+
+
 def _driver_for_path(path: str) -> str:
     """Return the OGR driver name appropriate for the given file extension."""
     ext = os.path.splitext(path)[1].lower()
@@ -38,11 +137,11 @@ def _driver_for_path(path: str) -> str:
 
 def count_polygons_per_class(vector_path: str, class_field: str) -> dict[Any, int]:
     """Count how many vector features per class exist in a layer."""
-    ds = _get_ogr().Open(vector_path)
-    if ds is None:
+    try:
+        ds, layer = open_vector_layer(vector_path)
+    except RuntimeError:
         return {}
 
-    layer = ds.GetLayer()
     class_counts: dict[Any, int] = {}
     for feature in layer:
         label = feature.GetField(class_field)
@@ -50,7 +149,7 @@ def count_polygons_per_class(vector_path: str, class_field: str) -> dict[Any, in
             continue
         class_counts[label] = class_counts.get(label, 0) + 1
 
-    ds = None
+    del layer, ds
     return class_counts
 
 
@@ -107,13 +206,7 @@ def split_vector_stratified(
         raise ValueError(f"train_percent must be between 1 and 99 when use_percent=True, got {train_percent}")
 
     # Open input vector
-    ds = ogr.Open(vector_path)
-    if ds is None:
-        raise RuntimeError(f"Unable to open vector dataset: {vector_path}")
-
-    lyr = ds.GetLayer()
-    if lyr is None:
-        raise RuntimeError(f"No layer found in vector dataset: {vector_path}")
+    ds, lyr = open_vector_layer(vector_path)
 
     # Extract features and labels
     features = []
@@ -129,7 +222,7 @@ def split_vector_stratified(
         features.append(feat.Clone())
         labels.append(label)
 
-    ds = None  # Close dataset
+    ds = None  # noqa: F841 - closes the dataset
 
     if len(features) < 2:
         raise RuntimeError("Not enough features for splitting (need at least 2 features).")
@@ -160,8 +253,9 @@ def split_vector_stratified(
     else:
         # Create output directory in temp
         out_dir = tempfile.mkdtemp(prefix="dzetsaka_vector_split_")
-        train_path = train_output or os.path.join(out_dir, "train.shp")
-        valid_path = validation_output or os.path.join(out_dir, "validation.shp")
+        # GeoPackage: shapefiles cut field names to 10 characters, the class field is then not found
+        train_path = train_output or os.path.join(out_dir, "train.gpkg")
+        valid_path = validation_output or os.path.join(out_dir, "validation.gpkg")
 
     # Select OGR driver based on output file extension
     driver_name = _driver_for_path(train_path)
@@ -169,9 +263,11 @@ def split_vector_stratified(
     if driver is None:
         raise RuntimeError(f"OGR driver '{driver_name}' unavailable.")
 
+    validation_driver = ogr.GetDriverByName(_driver_for_path(valid_path)) or driver
+
     # Write train and validation vector files
     _write_shapefile_subset(driver, train_path, train_feats, srs, defn, field_names)
-    _write_shapefile_subset(driver, valid_path, validation_feats, srs, defn, field_names)
+    _write_shapefile_subset(validation_driver, valid_path, validation_feats, srs, defn, field_names)
 
     return train_path, valid_path
 
@@ -208,7 +304,9 @@ def _write_shapefile_subset(
         raise RuntimeError(f"Unable to create output vector: {output_path}")
 
     # Create layer with same spatial reference and geometry type
-    out_lyr = out_ds.CreateLayer("subset", srs, defn.GetGeomType())
+    # Name the GeoPackage id column so that it cannot clash with a copied "fid" field
+    options = ["FID=dzetsaka_fid"] if driver.GetName() == "GPKG" else []
+    out_lyr = out_ds.CreateLayer("subset", srs, defn.GetGeomType(), options)
 
     # Add fields
     for field_name in field_names:
@@ -227,8 +325,11 @@ def _write_shapefile_subset(
             out_feat.SetGeometry(geom.Clone())
 
         # Copy attributes
-        for field_name in field_names:
-            out_feat.SetField(field_name, src_feat.GetField(field_name))
+        # By position: some formats rename fields on creation
+        for index, field_name in enumerate(field_names):
+            value = src_feat.GetField(field_name)
+            if value is not None:
+                out_feat.SetField(index, value)
 
         out_lyr.CreateFeature(out_feat)
         out_feat = None

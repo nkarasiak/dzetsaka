@@ -354,11 +354,12 @@ class DzetsakaGUI(QDialog):
                 )
                 return
 
-            dialog = BatchClassificationDialog(parent=self.iface.mainWindow(), iface=self.iface, plugin=self)
-            try:
-                dialog.exec()
-            except AttributeError:
-                dialog.exec_()
+            if self.batch_dialog is None:
+                self.batch_dialog = BatchClassificationDialog(
+                    parent=self.iface.mainWindow(), iface=self.iface, plugin=self
+                )
+            self.batch_dialog.show()
+            self.batch_dialog.raise_()
         except Exception as exc:
             self._report_unhandled_exception(
                 error_title="Batch Classification Error",

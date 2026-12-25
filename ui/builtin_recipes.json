@@ -586,7 +586,7 @@
                                         },
                         "validation":  {
                                            "split_percent":  75,
-                                           "nested_cv":  true,
+                                           "nested_cv":  false,
                                            "nested_inner_cv":  3,
                                            "nested_outer_cv":  5,
                                            "cv_mode":  "POLYGON_GROUP"
@@ -604,7 +604,7 @@
                                            "CUSTOM_CLASS_WEIGHTS":  {
 
                                                                     },
-                                           "USE_NESTED_CV":  true,
+                                           "USE_NESTED_CV":  false,
                                            "NESTED_INNER_CV":  3,
                                            "NESTED_OUTER_CV":  5,
                                            "CV_MODE":  "POLYGON_GROUP",

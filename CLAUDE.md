@@ -29,7 +29,7 @@ make test-coverage
 pytest --cov=dzetsaka --cov-report=html --cov-report=term
 
 # Run single test file
-pytest tests/unit/test_guided_workflow.py
+pytest tests/unit/test_workflow_helpers.py
 ```
 
 ### Linting and Formatting
@@ -97,7 +97,7 @@ The codebase follows a **hybrid architecture**:
 #### 1. Presentation Layer (`src/dzetsaka/presentation/qgis/`)
 - **QGIS plugin runtime** (`plugin_runtime.py`, `ui_init.py`, `runtime_bootstrap.py`)
 - **Dashboard UI** (`dashboard_dock.py`, `dashboard_execution.py`)
-- **Guided workflow** (`ui/classification_workflow_ui.py`) - main classification wizard
+- **Dashboard panel** (`ui/classification_workflow_ui.py`) - main classification UI
 - **Dependency management** (`dependency_installer.py`, `dependency_catalog.py`)
 - **Settings and configuration** (`config_runtime.py`, `settings_handlers.py`)
 
@@ -122,9 +122,9 @@ The codebase follows a **hybrid architecture**:
 
 ### Critical UI Components
 
-#### Guided Workflow Widget (`ui/classification_workflow_ui.py`)
-- **ClassificationSetupDialog**: Full wizard for new users
-- **QuickClassificationPanel**: Simplified panel for dashboard
+#### Dashboard Panel (`ui/classification_workflow_ui.py`)
+- **QuickClassificationPanel**: The dashboard panel. Common inputs are always visible, the rest is under "More options"; problems are written in the panel, not shown in pop-ups
+- **ClassListDialog** (`ui/class_list_dialog.py`): Table of the classes in the training data, for any number of classes
 - **ClassificationDashboardDock**: Main dockable panel that opens on plugin load
 - Contains recipe management, parameter selection, and classification execution
 

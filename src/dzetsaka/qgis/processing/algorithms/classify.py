@@ -6,6 +6,7 @@ import os
 
 from qgis.core import (
     QgsProcessingAlgorithm,
+    QgsProcessingException,
     QgsProcessingParameterFile,
     QgsProcessingParameterRasterDestination,
     QgsProcessingParameterRasterLayer,
@@ -14,7 +15,7 @@ from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtGui import QIcon
 
 from dzetsaka.application.use_cases.classify_raster import run_classification
-from dzetsaka.logging import show_error_dialog
+from dzetsaka.qgis.class_legend import CLASS_LEGEND
 from dzetsaka.qgis.logging import QgisLogger
 from dzetsaka.qgis.processing import metadata_helpers
 
@@ -60,10 +61,7 @@ class ClassifyAlgorithm(QgsProcessingAlgorithm):
             confidence_raster = self.parameterAsOutputLayer(parameters, self.CONFIDENCE_RASTER, context)
 
             if not os.path.exists(input_model):
-                error_msg = f"Model file not found: {input_model}"
-                feedback.reportError(error_msg)
-                show_error_dialog("dzetsaka Classify Error", error_msg)
-                return {}
+                raise QgsProcessingException(f"Model file not found: {input_model}")
 
             feedback.pushInfo(f"Input raster: {input_raster.source()}")
             feedback.pushInfo(f"Model file: {input_model}")
@@ -72,7 +70,7 @@ class ClassifyAlgorithm(QgsProcessingAlgorithm):
                 feedback.pushInfo(f"Confidence raster: {confidence_raster}")
 
             mask = None if input_mask is None else input_mask.source()
-            run_classification(
+            result = run_classification(
                 raster_path=input_raster.source(),
                 model_path=input_model,
                 output_path=output_raster,
@@ -82,20 +80,25 @@ class ClassifyAlgorithm(QgsProcessingAlgorithm):
                 feedback=feedback,
             )
 
-            return {self.OUTPUT_RASTER: output_raster}
+            if feedback.isCanceled():
+                return {}
+            if result is None:
+                raise QgsProcessingException("The classification did not complete. Check the QGIS log for details.")
 
-        except FileNotFoundError as exc:
-            error_msg = f"File not found: {exc!s}"
-            feedback.reportError(error_msg)
-            log.exception("Classification failed - file not found", exc)
-            show_error_dialog("dzetsaka Classify Error", error_msg)
-            return {}
+            if context.willLoadLayerOnCompletion(output_raster):
+                context.layerToLoadOnCompletionDetails(output_raster).setPostProcessor(CLASS_LEGEND)
+
+            outputs = {self.OUTPUT_RASTER: output_raster}
+            if confidence_raster:
+                outputs[self.CONFIDENCE_RASTER] = confidence_raster
+            return outputs
+
+        except QgsProcessingException:
+            raise
         except Exception as exc:
-            error_msg = f"Classification failed: {exc!s}"
-            feedback.reportError(error_msg)
+            # Raising is what marks the tool as failed; an empty result would look like a success.
             log.exception("Classification algorithm failed", exc)
-            show_error_dialog("dzetsaka Classify Error", error_msg)
-            return {}
+            raise QgsProcessingException(f"Classification failed: {exc!s}") from exc
 
     def tr(self, string):
         return QCoreApplication.translate("Processing", string)

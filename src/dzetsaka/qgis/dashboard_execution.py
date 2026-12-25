@@ -5,9 +5,6 @@ from __future__ import annotations
 import os
 import tempfile
 
-from dzetsaka.infrastructure.geo.vector_split import split_vector_stratified
-from dzetsaka.qgis.spatial_validation import confirm_polygon_group_split
-
 
 def execute_dashboard_config(plugin, config) -> None:
     """Run training and classification driven by dashboard config dict."""
@@ -48,7 +45,11 @@ def execute_dashboard_config(plugin, config) -> None:
             source_label="Dashboard",
         ):
             return
-        if not plugin._ensure_classifier_runtime_ready(
+        if not do_training:
+            # A saved model brings its own algorithm, and there is no sample left to check it with.
+            matrix_path = None
+            extra_param = {}
+        elif not plugin._ensure_classifier_runtime_ready(
             classifier_code,
             source_label="Dashboard",
             fallback_to_gmm=False,
@@ -80,31 +81,9 @@ def execute_dashboard_config(plugin, config) -> None:
         if not matrix_path:
             split_percent = 100
 
-        split_config = split_percent
-        cv_mode = str(extra_param.get("CV_MODE", "RANDOM_SPLIT")).upper()
-        if cv_mode == "POLYGON_GROUP" and matrix_path:
-            proceed, fallback_to_random = confirm_polygon_group_split(
-                plugin.iface.mainWindow(),
-                vector_path=vector_path,
-                class_field=class_field,
-                log=plugin.log,
-            )
-            if not proceed:
-                return
-            train_percent = int(split_percent)
-            if train_percent < 1 or train_percent > 99:
-                train_percent = 75
-            try:
-                train_vector, valid_vector = split_vector_stratified(vector_path, class_field, train_percent)
-                vector_path = train_vector
-                split_config = valid_vector
-            except Exception as exc:
-                plugin.log.warning(f"[Dashboard] Polygon label split failed, fallback to random split: {exc!s}")
-                split_config = split_percent
-            if fallback_to_random:
-                extra_param["CV_MODE"] = "RANDOM_SPLIT"
-
         confidence_map = config.get("confidence_map", "") or None
+        if confidence_map is True:  # asked for, without a file name: next to the map
+            confidence_map = f"{os.path.splitext(output_raster_path)[0]}_confidence.tif"
 
         plugin.log.info(
             f"[Dashboard] Starting {'training and ' if do_training else ''}classification with {classifier_code}",
@@ -116,7 +95,7 @@ def execute_dashboard_config(plugin, config) -> None:
             vector_path=vector_path if do_training else None,
             class_field=class_field if do_training else None,
             model_path=model_path,
-            split_config=split_config,
+            split_config=split_percent,
             random_seed=random_seed,
             matrix_path=matrix_path,
             classifier=classifier_code,

@@ -50,6 +50,7 @@ except ImportError:
     OPTUNA_AVAILABLE = False
 
 try:
+    from sklearn.base import clone
     from sklearn.model_selection import StratifiedKFold, cross_val_score
 
     SKLEARN_AVAILABLE = True
@@ -132,6 +133,7 @@ class OptunaOptimizer:
         cv: int | Any = 5,
         scoring: str = "f1_weighted",
         groups: np.ndarray | None = None,
+        base_estimator: Any | None = None,
     ) -> dict[str, Any]:
         """Run Optuna optimization and return best parameters.
 
@@ -147,11 +149,14 @@ class OptunaOptimizer:
             Scoring metric for optimization
         groups : np.ndarray, optional
             Group labels for GroupKFold or StratifiedGroupKFold CV splitters
+        base_estimator : Any, optional
+            Unfitted estimator to tune. Trials use copies of it, so its fixed settings
+            (class weights, label encoding...) apply while searching.
 
         Returns
         -------
         Dict[str, Any]
-            Dictionary of best hyperparameters found
+            Best hyperparameters, as estimator parameters ready for ``set_params``
 
         """
         # Create cross-validation strategy
@@ -159,6 +164,10 @@ class OptunaOptimizer:
             cv_splitter = StratifiedKFold(n_splits=cv, shuffle=True, random_state=self.random_seed)
         else:
             cv_splitter = cv
+
+        # Optuna's own best_params holds the names used while sampling (gamma_type, n_layers...),
+        # which are not all estimator parameters. Keep the real ones per trial.
+        trial_params: dict[int, dict[str, Any]] = {}
 
         # Define objective function
         def objective(trial: optuna.Trial) -> float:
@@ -169,6 +178,9 @@ class OptunaOptimizer:
             # Create classifier with suggested parameters
             try:
                 clf = self._create_classifier(self.classifier_code, params)
+                if base_estimator is not None:
+                    clf = clone(base_estimator).set_params(**params)
+                trial_params[trial.number] = params
             except Exception as e:
                 self.log.warning(f"Failed to create classifier with params {params}: {e}")
                 raise optuna.TrialPruned from e
@@ -217,7 +229,7 @@ class OptunaOptimizer:
             f"Optimization complete. Best score: {self.study.best_value:.4f}, Best params: {self.study.best_params}",
         )
 
-        return self.study.best_params
+        return dict(trial_params[self.study.best_trial.number])
 
     def _suggest_params(self, trial: optuna.Trial, classifier_code: str) -> dict[str, Any]:
         """Suggest hyperparameters for a given classifier.
@@ -360,8 +372,9 @@ class OptunaOptimizer:
 
         # Handle LR solver/penalty compatibility
         if classifier_code == "LR":
-            if params["penalty"] == "elasticnet" and params["solver"] != "saga":
+            if params["penalty"] == "elasticnet":
                 params["solver"] = "saga"
+                params.setdefault("l1_ratio", 0.5)
             elif params["penalty"] == "l1" and params["solver"] not in ["liblinear", "saga"]:
                 params["solver"] = "liblinear"
             elif params["penalty"] is None:
@@ -384,11 +397,13 @@ class OptunaOptimizer:
 
         if classifier_code == "XGB":
             try:
-                from xgboost import XGBClassifier
-
-                return XGBClassifier(**params)
+                import xgboost  # noqa: F401
             except ImportError as e:
                 raise ImportError("XGBoost is not installed. Install it with: pip install xgboost") from e
+            from ..wrappers.label_encoders import XGBLabelWrapper
+
+            # XGBoost itself only accepts labels 0..n-1; class numbers start at 1 here.
+            return XGBLabelWrapper(**params)
 
         elif classifier_code == "CB":
             try:

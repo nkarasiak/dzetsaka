@@ -199,7 +199,7 @@ For each integrated widget:
 
 ### Automated Testing
 
-- [ ] Add UI tests for validated widgets in `tests/unit/test_guided_workflow.py`
+- [ ] Add UI tests for validated widgets in `tests/unit/test_workflow_helpers.py`
 - [ ] Test that existing signal connections still work
 - [ ] Test that recipe serialization/deserialization works
 - [ ] Test that values are correctly passed to classification pipeline

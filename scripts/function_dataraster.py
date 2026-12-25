@@ -5,11 +5,31 @@
 import numpy as np
 
 try:
-    from osgeo import gdal, ogr
+    from osgeo import gdal
 except ImportError:
     import gdal
-    import ogr
-# from osgeo import gdal_array
+
+from dzetsaka.infrastructure.geo.vector_split import (
+    open_vector_layer,
+    read_text_classes,  # noqa: F401 - used by the pipeline
+    write_class_numbers,  # noqa: F401 - used by the pipeline
+)
+
+
+class NoTrainingPixelsError(ValueError):
+    """Raised when no labelled pixel with data could be read from the raster."""
+
+
+def valid_pixels(X, nodata=None):
+    """Return a mask of the rows of ``X`` (pixels x bands) that hold data.
+
+    A pixel is left out when any band is NaN or infinite, or when the first band equals ``nodata``.
+    """
+    valid = np.isfinite(X).all(axis=1)
+    if nodata is not None and not np.isnan(nodata):
+        # Compare in the type of X: a float64 nodata never equals its float32 copy (e.g. -3.4e38)
+        valid &= X[:, 0] != np.asarray(nodata).astype(X.dtype)
+    return valid
 
 
 def get_layer_source_path(layer):
@@ -46,7 +66,13 @@ def get_layer_source_path(layer):
 
         # 'path' key contains the file path for most providers
         if "path" in decoded:
-            return decoded["path"]
+            source = decoded["path"]
+            # Keep the table name and the filter: a GeoPackage can hold several layers
+            if decoded.get("layerName"):
+                source += f"|layername={decoded['layerName']}"
+            if decoded.get("subset"):
+                source += f"|subset={decoded['subset']}"
+            return source
         # Fallback to full URI if no path key
         return uri.split("|")[0]
 
@@ -138,29 +164,21 @@ def get_samples_from_roi(raster_name, roi_name, stand_name=False, getCoords=Fals
             Y: the label of the pixel
     Written by Mathieu Fauvel.
     """
-    # Open Raster
     raster = gdal.Open(raster_name, gdal.GA_ReadOnly)
     if raster is None:
-        print("Impossible to open " + raster_name)
-        # exit()
+        raise RuntimeError(f"Cannot open raster: {raster_name}")
 
-    # Open ROI
     roi = gdal.Open(roi_name, gdal.GA_ReadOnly)
     if roi is None:
-        print("Impossible to open " + roi_name)
-        # exit()
+        raise RuntimeError(f"Cannot open raster: {roi_name}")
 
     if stand_name:
-        # Open Stand
         stand = gdal.Open(stand_name, gdal.GA_ReadOnly)
         if stand is None:
-            print("Impossible to open " + stand_name)
-            # exit()
+            raise RuntimeError(f"Cannot open raster: {stand_name}")
 
-    # Some tests
     if (raster.RasterXSize != roi.RasterXSize) or (raster.RasterYSize != roi.RasterYSize):
-        print("Images should be of the same size")
-        # exit()
+        raise RuntimeError("The image and the rasterized training data have different sizes")
 
     # Get block size
     band = raster.GetRasterBand(1)
@@ -174,24 +192,10 @@ def get_samples_from_roi(raster_name, roi_name, stand_name=False, getCoords=Fals
     nc = raster.RasterXSize
     nl = raster.RasterYSize
 
-    ulx, xres, xskew, uly, yskew, yres = roi.GetGeoTransform()
+    nodata = raster.GetRasterBand(1).GetNoDataValue()
 
     if getCoords:
         coords = np.array([], dtype=np.uint16).reshape(0, 2)
-        """
-    # Old function which computes metric distance...
-    if getCoords :
-        #list of coords
-        coords = sp.array([]).reshape(0,2)
-
-        # convert pixel position to coordinate pos
-        def pixel2coord(coord):
-            #Returns global coordinates from pixel x, y coords
-            x,y=coord
-            xp = xres * x + xskew * y + ulx
-            yp = yskew * x + yres * y + uly
-            return[xp, yp]
-      """
 
     # Read block data
     X = np.array([]).reshape(0, d)
@@ -212,36 +216,30 @@ def get_samples_from_roi(raster_name, roi_name, stand_name=False, getCoords=Fals
             t = np.nonzero(ROI)
 
             if t[0].size > 0:
-                Y = np.concatenate((Y, ROI[t].reshape((t[0].shape[0], 1))))
-                if stand_name:
-                    STD = np.concatenate((STD, STAND[t].reshape((t[0].shape[0], 1))))
-                if getCoords:
-                    # coords = sp.append(coords,(i,j))
-                    # coordsTp = sp.array(([[cols,lines]]))
-                    # coords = sp.concatenate((coords,coordsTp))
-                    coordsTp = np.empty((t[0].shape[0], 2))
-                    coordsTp[:, 0] = t[1]
-                    coordsTp[:, 1] = [i] * t[1].shape[0]
-                    """
-                    for n,p in enumerate(coordsTp):
-                        coordsTp[n] = pixel2coord(p)
-                    """
-                    coords = np.concatenate((coords, coordsTp))
-
                 # Load all bands at once for this block, then extract ROI pixels
                 # This is more efficient than reading band by band
                 block_data = raster.ReadAsArray(j, i, cols, lines)  # Shape: (d, lines, cols)
                 Xtp = (
                     block_data[t].reshape(-1, 1) if d == 1 else block_data[:, t[0], t[1]].T
                 )  # Shape: (n_pixels, d) for multi-band
-                try:
-                    X = np.concatenate((X, Xtp))
-                except MemoryError:
-                    print("Impossible to allocate memory: ROI too big")
-                    exit()
+
+                # Pixels without data would distort the scaling and the model
+                keep = valid_pixels(Xtp, nodata)
+                Xtp = Xtp[keep]
+                t = (t[0][keep], t[1][keep])
+
+                Y = np.concatenate((Y, ROI[t].reshape(-1, 1)))
+                if stand_name:
+                    STD = np.concatenate((STD, STAND[t].reshape(-1, 1)))
+                if getCoords:
+                    # Position of the pixels in the whole image, not in the block
+                    coords = np.concatenate((coords, np.column_stack((t[1] + j, t[0] + i))))
+                X = np.concatenate((X, Xtp))
+
+    if X.shape[0] == 0:
+        raise NoTrainingPixelsError("No labelled pixel with data was found in the raster")
 
     # Clean/Close variables
-    del Xtp
     roi = None  # Close the roi file
     raster = None  # Close the raster file
 
@@ -276,9 +274,7 @@ def rasterize(data, vectorSrc, field, outFile):
     """Rasterize vector data using reference raster geometry."""
     dataSrc = gdal.Open(data)
 
-    shp = ogr.Open(vectorSrc)
-
-    lyr = shp.GetLayer()
+    shp, lyr = open_vector_layer(vectorSrc)
 
     driver = gdal.GetDriverByName("GTiff")
     dst_ds = driver.Create(outFile, dataSrc.RasterXSize, dataSrc.RasterYSize, 1, gdal.GDT_UInt16)
@@ -290,7 +286,7 @@ def rasterize(data, vectorSrc, field, outFile):
         OPTIONS = ["ATTRIBUTE=" + field]
         gdal.RasterizeLayer(dst_ds, [1], lyr, None, options=OPTIONS)
 
-    data, dst_ds, shp, lyr = None, None, None, None
+    data, dst_ds, shp, lyr = None, None, None, None  # noqa: F841 - closes the datasets
     return outFile
 
 

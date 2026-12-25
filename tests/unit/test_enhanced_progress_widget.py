@@ -6,7 +6,7 @@ import pytest
 
 # These tests require QGIS environment
 qtwidgets = pytest.importorskip("qgis.PyQt.QtWidgets")
-if not hasattr(qtwidgets, "QApplication"):
+if not getattr(qtwidgets, "__file__", None):  # other test files install a fake one
     pytest.skip("QGIS QtWidgets QApplication is unavailable", allow_module_level=True)
 QApplication = qtwidgets.QApplication
 
@@ -74,7 +74,7 @@ class TestEnhancedProgressWidget:
 
         assert widget.progress_bar.value() == 30
         assert widget.sub_task_label.text() == "Testing parameter set 3/10"
-        assert widget.sub_task_label.isVisible()
+        assert widget.sub_task_label.isVisibleTo(widget)
 
     def test_set_progress_clamps_values(self, qapp):
         """Test that progress values are clamped to 0-100."""
@@ -100,7 +100,7 @@ class TestEnhancedProgressWidget:
         widget.set_progress(75, 100)
 
         # Time label should be visible and contain "remaining"
-        if widget.time_label.isVisible():
+        if widget.time_label.isVisibleTo(widget):
             assert "remaining" in widget.time_label.text() or "Elapsed" in widget.time_label.text()
 
     def test_completion_time_display(self, qapp):
@@ -115,7 +115,7 @@ class TestEnhancedProgressWidget:
         widget.set_progress(100, 100)
 
         # Should show "Completed in Xs"
-        assert widget.time_label.isVisible()
+        assert widget.time_label.isVisibleTo(widget)
         assert "Completed" in widget.time_label.text()
 
     def test_reset(self, qapp):
@@ -132,9 +132,9 @@ class TestEnhancedProgressWidget:
         # Check reset state
         assert widget.progress_bar.value() == 0
         assert widget.sub_task_label.text() == ""
-        assert not widget.sub_task_label.isVisible()
+        assert not widget.sub_task_label.isVisibleTo(widget)
         assert widget.time_label.text() == ""
-        assert not widget.time_label.isVisible()
+        assert not widget.time_label.isVisibleTo(widget)
         assert widget.start_time is not None  # Should be reset to now
 
 

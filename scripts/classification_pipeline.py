@@ -79,11 +79,13 @@ except Exception:
 
 import base64
 import contextlib
+import csv
 import html
 import json
 import math
 import os
 import pickle  # nosec B403
+import shutil
 import tempfile
 import warnings
 import webbrowser
@@ -92,7 +94,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
-from osgeo import gdal, ogr
+from osgeo import gdal
 
 # Try to import Optuna optimizer (optional)
 try:
@@ -110,6 +112,13 @@ class OptunaOptimizationError(RuntimeError):
 
 class PolygonCoverageInsufficientError(RuntimeError):
     """Raised when polygon-based CV cannot run because some classes lack polygons."""
+
+
+class InputDataError(RuntimeError):
+    """Raised when the run cannot proceed because of the user's data, model file, or environment.
+
+    The message is meant to be shown as is; it is not a plugin defect to report.
+    """
 
 
 # Try to import SHAP explainer (optional)
@@ -200,7 +209,7 @@ from dzetsaka.constants import (  # noqa: E402
     MEMORY_LIMIT_MB,
     SHAP_SAMPLE_SIZE_DEFAULT,
 )
-from dzetsaka.logging import Reporter, show_issue_popup  # noqa: E402
+from dzetsaka.logging import Reporter  # noqa: E402
 
 from .wrappers.label_encoders import (  # noqa: E402
     SKLEARN_AVAILABLE as WRAPPERS_SKLEARN_AVAILABLE,
@@ -461,7 +470,16 @@ def _get_available_memory_mb() -> int:
 
 MAX_MEMORY_MB = MEMORY_LIMIT_MB
 MIN_CROSS_VALIDATION_SPLITS = 2
+# Classifiers without a class_weight parameter whose fit() accepts per-sample weights
+SAMPLE_WEIGHT_CLASSIFIERS = ("XGB", "CB", "GBC", "NB")
 LOG_TAG = "Dzetsaka"
+
+
+def _ensure_parent_dir(path: str) -> None:
+    """Create the folder that will hold ``path`` when it does not exist yet."""
+    folder = os.path.dirname(path)
+    if folder:
+        os.makedirs(folder, exist_ok=True)
 
 
 def _param_grid_size(param_grid: Dict[str, Any]) -> int:
@@ -618,26 +636,29 @@ def _build_label_name_map(
     class_field: str,
     label_column: str,
     manual_map: Dict[str, str],
+    class_numbers: Dict[str, int],
 ) -> Dict[str, str]:
-    """Build class value -> display name map from manual map and optional vector label column."""
-    result = dict(manual_map)
+    """Build class value -> display name map from manual map and optional vector label column.
+
+    ``class_numbers`` gives the number of each class when the class field holds names.
+    """
+    result = {str(class_numbers.get(key, key)): name for key, name in manual_map.items()}
+    names = {str(number): name for name, number in class_numbers.items()}
     if not vector_path or not label_column:
-        return result
-    ds = ogr.Open(vector_path)
-    if ds is None:
-        return result
-    lyr = ds.GetLayer()
-    if lyr is None:
-        return result
+        return {**names, **result}
+    try:
+        _ds, lyr = dataraster.open_vector_layer(vector_path)
+    except RuntimeError:
+        return {**names, **result}
     for feat in lyr:
         cls_val = feat.GetField(class_field)
         lbl_val = feat.GetField(label_column)
         if cls_val in (None, "") or lbl_val in (None, ""):
             continue
-        key = _value_key(cls_val)
+        key = _value_key(class_numbers.get(str(cls_val).strip(), cls_val))
         if key not in result:
             result[key] = str(lbl_val)
-    return result
+    return {**names, **result}
 
 
 def _compute_metrics_from_cm(cm: np.ndarray) -> Dict[str, Any]:
@@ -738,21 +759,47 @@ def _write_report_bundle(
             )
         return sanitized
 
+    # Above this number of classes, charts are unreadable and tables say the same twice
+    many_classes = len(class_names) > 20
+
+    def _confusions_html_table(matrix: np.ndarray, names: List[str], limit: int = 15) -> str:
+        """List the pairs of classes that are confused most often."""
+        errors = matrix.astype(int).copy()
+        np.fill_diagonal(errors, 0)
+        totals = matrix.astype(int).sum(axis=1)
+        rows = []
+        for index in np.argsort(errors, axis=None, kind="stable")[::-1][:limit]:
+            i, j = np.unravel_index(index, errors.shape)
+            if errors[i, j] == 0:
+                break
+            rows.append(
+                f"<tr><td>{html.escape(str(names[i]))}</td><td>{html.escape(str(names[j]))}</td>"
+                f"<td>{errors[i, j]}</td><td>{100 * errors[i, j] / totals[i]:.1f}%</td></tr>"
+            )
+        if not rows:
+            return "<p>No confusion: every validation sample was classified correctly.</p>"
+        return (
+            "<table><thead><tr><th>Reference class</th><th>Classified as</th><th>Samples</th>"
+            "<th>Share of the reference class</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+        )
+
     def _confusion_matrix_html_table(matrix: np.ndarray, names: List[str]) -> str:
         header_cells = "".join(f"<th>{html.escape(str(n))}</th>" for n in names)
         body_rows = []
         matrix_int = matrix.astype(int)
         for i, row in enumerate(matrix_int):
             label = html.escape(str(names[i]))
-            cells = "".join(f"<td>{int(v)}</td>" for v in row)
+            cells = "".join(
+                f"<td class='{'zero' if not v else 'ok' if i == j else 'error'}'>{int(v)}</td>" for j, v in enumerate(row)
+            )
             body_rows.append(f"<tr><th>{label}</th>{cells}</tr>")
         return (
-            "<table class='cm'>"
+            "<div class='scroll'><table class='cm'>"
             "<thead><tr><th>true/pred</th>"
             + header_cells
             + "</tr></thead><tbody>"
             + "".join(body_rows)
-            + "</tbody></table>"
+            + "</tbody></table></div>"
         )
 
     def _per_class_metrics_html_table(values: List[Any], names: List[str], metrics: Dict[str, Any]) -> str:
@@ -767,7 +814,9 @@ def _write_report_bundle(
             recall = metrics["recall_per_class"][i]
             f1 = metrics["f1_per_class"][i]
 
-            def metric_cell(value):
+            def metric_cell(value, checked=support > 0):
+                if not checked:
+                    return "<td class='muted'>not checked</td>"
                 color = (
                     COLOR_SUCCESS
                     if value >= ACCURACY_GOOD_THRESHOLD
@@ -800,20 +849,19 @@ def _write_report_bundle(
     np.savetxt(numeric_csv, cm.astype(int), delimiter=",", fmt="%d")
 
     labeled_csv = os.path.join(report_dir, "confusion_matrix_labeled.csv")
-    with open(labeled_csv, "w", encoding="utf-8") as handle:
-        handle.write("true/pred," + ",".join(class_names) + "\n")
+    with open(labeled_csv, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(["true/pred", *class_names])
         for i, row in enumerate(cm.astype(int)):
-            handle.write(class_names[i] + "," + ",".join(str(v) for v in row) + "\n")
+            writer.writerow([class_names[i], *row])
 
     per_class_csv = os.path.join(report_dir, "per_class_metrics.csv")
-    with open(per_class_csv, "w", encoding="utf-8") as handle:
-        handle.write("class_value,class_name,precision,recall,f1,support\n")
+    with open(per_class_csv, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(["class_value", "class_name", "precision", "recall", "f1", "support"])
         for i, cls_val in enumerate(class_values):
-            handle.write(
-                f"{cls_val},{class_names[i]},{summary_metrics['precision_per_class'][i]:.6f},"
-                f"{summary_metrics['recall_per_class'][i]:.6f},{summary_metrics['f1_per_class'][i]:.6f},"
-                f"{summary_metrics['support_per_class'][i]}\n",
-            )
+            scores = [f"{summary_metrics[key][i]:.6f}" for key in ("precision_per_class", "recall_per_class", "f1_per_class")]
+            writer.writerow([cls_val, class_names[i], *scores, summary_metrics["support_per_class"][i]])
 
     metrics_json = os.path.join(report_dir, "metrics.json")
     with open(metrics_json, "w", encoding="utf-8") as handle:
@@ -904,6 +952,9 @@ def _write_report_bundle(
     try:
         import matplotlib.pyplot as plt
 
+        # Short enough for the axes, and without "$", which starts a formula
+        axis_names = [(f"{n[:23]}…" if len(n) > 24 else n).replace("$", r"\$") for n in map(str, class_names)]
+
         def _apply_text_contrast(ax, values, threshold, light="#f8fafc", dark="#111827"):
             arr = np.asarray(values, dtype=float)
             n_cols = arr.shape[1] if arr.ndim == 2 else 0
@@ -922,31 +973,36 @@ def _write_report_bundle(
             try:
                 import pandas as pd
 
-                cm_df = pd.DataFrame(cm_int, index=class_names, columns=class_names)
+                cm_df = pd.DataFrame(cm_int, index=axis_names, columns=axis_names)
                 # Real confusion matrix counts (no normalization), as requested.
-                sns.heatmap(cm_df, annot=True, fmt="g", ax=ax)
+                sns.heatmap(cm_df, annot=not many_classes, fmt="g", ax=ax)
             except Exception:
-                sns.heatmap(cm_int, annot=True, fmt="g", ax=ax)
+                sns.heatmap(cm_int, annot=not many_classes, fmt="g", ax=ax)
         except Exception:
             fig = plt.figure(figsize=(8, 6))
             ax = fig.add_subplot(111)
             im = ax.imshow(cm.astype(int), cmap="Blues")
             fig.colorbar(im, ax=ax)
-            for r in range(cm.shape[0]):
+            for r in range(0 if many_classes else cm.shape[0]):
                 for c in range(cm.shape[1]):
                     ax.text(c, r, str(int(cm[r, c])), ha="center", va="center", fontsize=8)
         ax.set_xlabel("Predicted")
         ax.set_ylabel("Reference")
-        ax.set_xticks(range(len(class_names)))
-        ax.set_yticks(range(len(class_names)))
-        ax.set_xticklabels(class_names, rotation=0, ha="center")
-        ax.set_yticklabels(class_names, rotation=0)
+        # seaborn draws cell i from i to i + 1, imshow centres it on i. Label at most 30 classes.
+        offset = 0.5 if min(ax.get_xlim()) >= 0 else 0
+        step = -(-len(class_names) // 30)
+        ticks = [index + offset for index in range(0, len(class_names), step)]
+        ax.set_xticks(ticks)
+        ax.set_yticks(ticks)
+        crowded = many_classes or sum(map(len, axis_names)) > 60
+        ax.set_xticklabels(axis_names[::step], rotation=90 if crowded else 0, ha="center")
+        ax.set_yticklabels(axis_names[::step], rotation=0)
         fig.tight_layout()
         fig.savefig(heatmap_png, dpi=150)
         plt.close(fig)
 
         # Classification-report heatmap (precision/recall/F1)
-        if y_true is not None and y_pred is not None:
+        if y_true is not None and y_pred is not None and not many_classes:
             with contextlib.suppress(Exception):
                 import pandas as pd
                 from sklearn.metrics import classification_report as sk_classification_report
@@ -955,7 +1011,7 @@ def _write_report_bundle(
                     y_true,
                     y_pred,
                     labels=class_values,
-                    target_names=[str(n) for n in class_names],
+                    target_names=[str(n).replace("$", r"\$") for n in class_names],
                     output_dict=True,
                     zero_division=0,
                 )
@@ -1097,8 +1153,6 @@ def _write_report_bundle(
             legend_rows.append(
                 "<tr>"
                 f"<td><span class='legend-dot' style='background:{color};'></span>{html.escape(str(names[i]))}</td>"
-                f"<td>{count}</td>"
-                f"<td>{pct * 100.0:.1f}%</td>"
                 "</tr>",
             )
             start_angle = end_angle
@@ -1106,7 +1160,7 @@ def _write_report_bundle(
         return (
             "<div class='pie-wrap'>"
             f"<svg class='pie-svg' viewBox='0 0 240 240' role='img' aria-label='Class distribution pie chart'>{''.join(wedges)}</svg>"
-            "<table class='pie-legend'><thead><tr><th>Class</th><th>Samples</th><th>Percentage</th></tr></thead>"
+            "<table class='pie-legend'>"
             f"<tbody>{''.join(legend_rows)}</tbody></table>"
             "</div>"
         )
@@ -1172,7 +1226,7 @@ def _write_report_bundle(
         # Class distribution analysis
         support_per_class = summary_metrics.get("support_per_class", [])
         if support_per_class:
-            min_support = min(support_per_class)
+            min_support = min((n for n in support_per_class if n), default=0)  # classes that were checked
             max_support = max(support_per_class)
             imbalance_ratio = max_support / min_support if min_support > 0 else float("inf")
 
@@ -1301,6 +1355,10 @@ def _write_report_bundle(
             "td{text-align:center;}"
             "table.cm{margin:12px 0;}"
             "table.cm th{text-align:center;font-size:12px;}"
+            ".scroll{max-height:75vh;overflow:auto;border:1px solid var(--line);border-radius:8px;margin:12px 0;}"
+            ".scroll table.cm{margin:0;}.cm thead th{position:sticky;top:0;z-index:1;}"
+            ".cm tbody th{position:sticky;left:0;}.cm thead th:first-child{left:0;z-index:2;}"
+            ".cm .zero{color:#cbd5e1;}.cm .ok{background:#d1fae5;}.cm .error{background:#fee2e2;font-weight:600;}"
             "table.cm td{font-family:Consolas,Monaco,'Courier New',monospace;}"
             "pre{background:#0f172a;color:#e2e8f0;padding:16px;border-radius:8px;overflow-x:auto;"
             "border:1px solid #334155;font-size:12px;line-height:1.5;}"
@@ -1461,7 +1519,7 @@ def _write_report_bundle(
         handle.write("<h3>Class Imbalance Handling</h3>")
         support_per_class = summary_metrics.get("support_per_class", [])
         if support_per_class and len(support_per_class) > 1:
-            min_support = min(support_per_class)
+            min_support = min((n for n in support_per_class if n), default=0)  # classes that were checked
             max_support = max(support_per_class)
             imbalance_ratio = max_support / min_support if min_support > 0 else float("inf")
             if imbalance_ratio > 5:
@@ -1615,10 +1673,19 @@ def _write_report_bundle(
 
         handle.write("<div class='card'><h3>📈 Sample Distribution</h3>")
         handle.write(f"<p style='margin:8px 0;'><strong>Total samples:</strong> {total_samples:,}</p>")
-        handle.write(_class_distribution_html_table(class_values, class_names, support_per_class))
-        handle.write(_class_distribution_pie_svg(class_values, class_names, support_per_class))
+        if many_classes:
+            handle.write("<p>See the per-class metrics below for the samples of each class.</p>")
+        else:
+            handle.write(_class_distribution_html_table(class_values, class_names, support_per_class))
+            if len(class_names) <= 10:  # one colour each
+                handle.write(_class_distribution_pie_svg(class_values, class_names, support_per_class))
         handle.write("</div>")
         handle.write("</div>")
+
+        if many_classes:
+            handle.write("<div class='section'><h2>Most Frequent Confusions</h2>")
+            handle.write(_confusions_html_table(cm, class_names))
+            handle.write("</div>")
 
         # Confusion Matrix
         handle.write("<div class='section'><h2>Confusion Matrix</h2>")
@@ -1690,6 +1757,9 @@ def _extract_shap_settings(extra_param: Optional[Dict[str, Any]]) -> Tuple[bool,
 
 class LearnModel:
     """Machine learning model training class for dzetsaka classification."""
+
+    # Number of each class name, when the class field holds text
+    class_numbers: Dict[str, int] = {}  # noqa: RUF012 - replaced, never changed
 
     def __init__(
         self,
@@ -1765,6 +1835,8 @@ class LearnModel:
                 Custom weights {class_label: weight}
 
             Validation (Phase 3):
+            - 'CV_SPLITS': int, optional
+                Number of folds for hyperparameter tuning (default depends on the algorithm)
             - 'USE_NESTED_CV': bool, default=False
                 Use nested cross-validation for unbiased evaluation
             - 'NESTED_INNER_CV': int, default=3
@@ -1799,6 +1871,7 @@ class LearnModel:
         # Initialize and validate parameters
         self._validate_inputs(raster_path, vector_path, classifier, feedback)
         extra_param = extra_param or {}
+        self.class_numbers = {}
 
         # Setup progress tracking
         total = 100 / 10
@@ -1816,12 +1889,12 @@ class LearnModel:
             )
 
         except Exception as e:
-            self._handle_data_loading_error(e, class_field, feedback, progress)
-            return
+            if progress and hasattr(progress, "reset"):
+                progress.reset()
+            raise InputDataError(self._data_loading_error_message(e, class_field)) from e
 
-        [n, d] = X.shape
-        n_classes = int(Y.max())
-        split_value = split_config
+        # The rest of the training only distinguishes "a percentage" from "a named mode or vector path".
+        split_value = int(split_config) if isinstance(split_config, float) else split_config
 
         # Validate labels before any training
         finite_mask = np.isfinite(Y)
@@ -1831,11 +1904,13 @@ class LearnModel:
                 report,
                 f"Warning: Non-finite class labels detected. Dropping {dropped} samples before training.",
             )
-            X = X[finite_mask]
-            Y = Y[finite_mask]
+            keep = np.ravel(finite_mask)
+            X = X[keep]
+            Y = Y[keep]
+            if polygon_groups is not None:
+                polygon_groups = polygon_groups[keep]
             if X.size == 0 or Y.size == 0:
-                _report(report, "Error: No valid training labels remain after filtering.")
-                return
+                raise InputDataError("No valid training labels remain after removing empty class values.")
 
         # Cleanup handled in _load_and_prepare_data method
         # os.remove(filename)
@@ -1844,17 +1919,12 @@ class LearnModel:
         # Phase 3: Class imbalance handling
         self._handle_class_imbalance(X, Y, classifier, extra_param)
 
-        # Apply SMOTE oversampling if enabled
-        if extra_param.get("USE_SMOTE", False):
-            X, Y = self._apply_smote(X, Y, extra_param)
-
-        # Compute class weights if enabled
-        self.class_weights_ = None
-        if extra_param.get("USE_CLASS_WEIGHTS", False):
-            self.class_weights_ = self._compute_weights(Y, extra_param)
-
-        [n, d] = X.shape
-        n_classes = int(Y.max())
+        if extra_param.get("USE_NESTED_CV", False):
+            _report(
+                report,
+                "Warning: USE_NESTED_CV is ignored during training. "
+                "Run the 'Nested cross-validation' processing tool to get nested CV scores.",
+            )
 
         # Scale the data
         X, M, m = self.scale(X)
@@ -1866,38 +1936,12 @@ class LearnModel:
         # the remaining for testing
 
         try:
-            if isinstance(split_value, (int, float)):
-                if split_value < 100:
-                    # Random stratified selection of samples
-                    # Collect indices first, then create arrays in one operation
-                    # This avoids O(n^2) memory allocation from repeated concatenation
-                    np.random.seed(random_seed)
-
-                    train_indices = []
-                    test_indices = []
-
-                    for i in range(n_classes):
-                        t = np.where((i + 1) == Y)[0]
-                        nc = t.size
-                        ns = int(nc * (split_value / float(100)))
-                        rp = np.random.permutation(nc)
-                        train_indices.append(t[rp[:ns]])
-                        test_indices.append(t[rp[ns:]])
-
-                    # Concatenate all indices at once
-                    train_idx = np.concatenate(train_indices)
-                    test_idx = np.concatenate(test_indices)
-
-                    # Create arrays using fancy indexing (single operation)
-                    x = X[train_idx, :]
-                    y = Y[train_idx]
-                    xt = X[test_idx, :]
-                    yt = Y[test_idx]
-
-                else:
-                    x, y = X, Y
-                    self.x = x
-                    self.y = y
+            if isinstance(split_value, int) and split_value < 100:
+                train_idx, test_idx = self._split_train_test(Y, polygon_groups, split_value, random_seed)
+                x, y = X[train_idx, :], Y[train_idx]
+                xt, yt = X[test_idx, :], Y[test_idx]
+                if polygon_groups is not None:
+                    polygon_groups = polygon_groups[train_idx]
             else:
                 x, y = X, Y
                 self.x = x
@@ -1919,6 +1963,22 @@ class LearnModel:
             zero_range_mask = den == 0
             if np.any(zero_range_mask):
                 xt[:, zero_range_mask] = Xt_raw[:, zero_range_mask]
+
+        # Rebalance the training part only: synthetic samples in the validation part
+        # would inflate the reported accuracy.
+        if extra_param.get("USE_SMOTE", False) and split_value not in ("SLOO", "STAND"):
+            n_before = len(y)
+            x, y = self._apply_smote(x, np.ravel(y), extra_param)
+            if polygon_groups is not None and len(y) != n_before:
+                _report(
+                    report,
+                    "Warning: SMOTE samples belong to no polygon; hyperparameters are tuned with pixel-based folds.",
+                )
+                polygon_groups = None
+
+        self.class_weights_ = None
+        if extra_param.get("USE_CLASS_WEIGHTS", False):
+            self.class_weights_ = self._compute_weights(y, extra_param)
 
         _report(report, int(2 * total))
         if feedback == "gui":
@@ -1949,6 +2009,8 @@ class LearnModel:
                 # tau=10.0**sp.arange(-8,8,0.5)
                 model = gmmr.GMMR()
                 model.learn(x, y)
+                if self.class_weights_:
+                    _report(report, "Warning: GMM does not support class weights; they are ignored.")
                 # htau,err = model.cross_validation(x,y,tau)
                 # model.tau = htau
             except Exception as e:
@@ -1961,21 +2023,15 @@ class LearnModel:
 
             # model_selection = True
             try:
+                from sklearn.base import clone as sklearn_clone
                 from sklearn.model_selection import GridSearchCV, StratifiedGroupKFold, StratifiedKFold
 
                 joblib = __import__("joblib")  # Test for joblib dependency
             except ImportError as e:
-                if "joblib" in str(e):
-                    _report(
-                        report,
-                        "Missing dependency: joblib. Please install with: pip install joblib",
-                    )
-                    return
-                _report(
-                    report,
-                    "Missing scikit-learn dependency for {classifier}. Please install with: pip install scikit-learn. Error: {e}",
-                )
-                return
+                missing = "joblib" if "joblib" in str(e) else "scikit-learn"
+                raise InputDataError(
+                    f"{classifier_code_input} needs {missing}. Install it with: pip install {missing} ({e})"
+                ) from e
 
             try:
                 if extra_param and "param_algo" in extra_param:
@@ -2117,16 +2173,13 @@ class LearnModel:
                     import importlib.util
 
                     if importlib.util.find_spec("xgboost") is None:
-                        _report(report, "XGBoost not found. Install with: pip install xgboost")
-                        return
+                        raise InputDataError("XGBoost not found. Install it with: pip install xgboost")
                     xgb_wrapper = _get_xgboost_wrapper()
                     if xgb_wrapper is None:
-                        _report(
-                            report,
+                        raise InputDataError(
                             "XGBoost requires a usable scikit-learn runtime for label encoding. "
-                            "Install with: pip install scikit-learn and restart QGIS.",
+                            "Install it with: pip install scikit-learn, then restart QGIS."
                         )
-                        return
 
                     config = CLASSIFIER_CONFIGS["XGB"]
                     param_grid = config["param_grid"]
@@ -2144,16 +2197,13 @@ class LearnModel:
                     import importlib.util
 
                     if importlib.util.find_spec("catboost") is None:
-                        _report(report, "CatBoost not found. Install with: pip install catboost")
-                        return
+                        raise InputDataError("CatBoost not found. Install it with: pip install catboost")
                     cb_wrapper = _get_catboost_wrapper()
                     if cb_wrapper is None:
-                        _report(
-                            report,
+                        raise InputDataError(
                             "CatBoost requires a usable scikit-learn runtime for label encoding. "
-                            "Install with: pip install scikit-learn and restart QGIS.",
+                            "Install it with: pip install scikit-learn, then restart QGIS."
                         )
-                        return
 
                     config = CLASSIFIER_CONFIGS["CB"]
                     param_grid = config["param_grid"].copy()
@@ -2262,16 +2312,12 @@ class LearnModel:
                         classifier = MLPClassifier(random_state=random_seed, max_iter=500)
                     n_splits = config["n_splits"]
 
+            except InputDataError:
+                raise
             except ImportError as e:
-                _report(report, "Import error for classifier " + classifier + ": " + str(e))
-                if feedback == "gui":
-                    progress.reset()
-                return
+                raise InputDataError(f"Could not import what {classifier_code_input} needs: {e}") from e
             except Exception as e:
-                _report(report, "Error initializing classifier " + classifier + ": " + str(e))
-                if feedback == "gui":
-                    progress.reset()
-                return
+                raise RuntimeError(f"Could not initialize classifier {classifier_code_input}: {e}") from e
 
             if feedback == "gui":
                 progress.prgBar.setValue(30)
@@ -2280,16 +2326,10 @@ class LearnModel:
 
             # Validate training data before proceeding
             if x.shape[0] == 0 or y.shape[0] == 0:
-                _report(report, "Error: No training data found. Check your training samples.")
-                if feedback == "gui":
-                    progress.reset()
-                return
+                raise InputDataError("No training data found. Check your training samples.")
 
             if x.shape[0] != y.shape[0]:
-                _report(report, "Error: Mismatch between feature data and labels. Check your training data.")
-                if feedback == "gui":
-                    progress.reset()
-                return
+                raise InputDataError("Mismatch between feature data and labels. Check your training data.")
 
             # Check for any NaN or infinite values
             if np.any(np.isnan(x)) or np.any(np.isinf(x)):
@@ -2301,7 +2341,15 @@ class LearnModel:
 
             # Check if all classes have sufficient samples for cross-validation
             unique_classes, class_counts = np.unique(y, return_counts=True)
+            if len(unique_classes) < 2:
+                raise InputDataError(
+                    f"Only one class ({self._class_label(unique_classes[0])}) has training pixels. At least two are needed. "
+                    f"Check the '{class_field}' field and that every class has polygons over the image."
+                )
             min_samples = np.min(class_counts)
+            if min_samples < 2:
+                rare = ", ".join(self._class_label(c) for c in unique_classes[class_counts < 2])
+                raise InputDataError(f"Class {rare} has only one training pixel. Add more samples for it.")
             max_samples = np.max(class_counts)
             sample_count = int(x.shape[0])
             imbalance_ratio = float(max_samples / max(min_samples, 1))
@@ -2319,20 +2367,36 @@ class LearnModel:
                     n_splits = 2
                     _report(report, "Fast mode: reduced cross-validation folds to 2.")
 
+            if "CV_SPLITS" in extra_param:
+                n_splits = max(2, int(extra_param["CV_SPLITS"]))
+
             if min_samples < n_splits:
                 n_splits = max(2, min_samples)
                 _report(report, f"Adjusting cross-validation splits to {n_splits} due to small class sizes")
 
             # Initialize cross-validation after validation and potential n_splits adjustment
             # Use StratifiedGroupKFold for polygon-based CV (POLYGON_GROUP mode)
-            polygon_groups_for_cv = polygon_groups
-            if polygon_groups_for_cv is not None and isinstance(split_value, int):
-                try:
-                    self._ensure_polygon_group_counts(y, polygon_groups_for_cv, n_splits)
-                except PolygonCoverageInsufficientError as exc:
-                    _report(report, str(exc))
-                    raise
-            if polygon_groups_for_cv is not None and isinstance(split_value, int):
+            polygon_groups_for_cv = polygon_groups if isinstance(split_value, int) else None
+            if (
+                polygon_groups_for_cv is not None
+                and split_value < 100
+                and self._classes_with_too_few_polygons(y, polygon_groups_for_cv, MIN_CROSS_VALIDATION_SPLITS)
+            ):
+                # The accuracy check already holds out whole polygons; only the tuning folds change.
+                _report(
+                    report,
+                    "Warning: some classes keep a single training polygon; "
+                    "hyperparameters are tuned with pixel-based folds.",
+                )
+                polygon_groups_for_cv = None
+            if polygon_groups_for_cv is not None:
+                # Every fold needs each class, so folds cannot outnumber the polygons of the rarest class.
+                self._ensure_polygon_group_counts(y, polygon_groups_for_cv, MIN_CROSS_VALIDATION_SPLITS)
+                n_splits = min(
+                    n_splits,
+                    min(len(np.unique(polygon_groups_for_cv[y == cls])) for cls in unique_classes),
+                )
+            if polygon_groups_for_cv is not None:
                 # Polygon-based cross-validation: ensure pixels from same polygon stay together
                 n_unique_groups = len(np.unique(polygon_groups_for_cv))
                 if n_unique_groups < n_splits:
@@ -2378,6 +2442,25 @@ class LearnModel:
                     f"(from {sample_count}). Final model is still fit on full data.",
                 )
 
+            # Class weights: native parameter where the estimator has one, per-sample weights otherwise.
+            use_sample_weight = False
+            if self.class_weights_:
+                if "class_weight" in classifier.get_params():
+                    classifier.set_params(class_weight=self.class_weights_)
+                elif classifier_code_input in SAMPLE_WEIGHT_CLASSIFIERS:
+                    use_sample_weight = True
+                else:
+                    _report(
+                        report,
+                        f"Warning: {classifier_code_input} does not support class weights; they are ignored.",
+                    )
+
+            def _weights_for(labels):
+                """Fit keyword arguments carrying the per-sample weights, when they are in use."""
+                if not use_sample_weight:
+                    return {}
+                return {"sample_weight": compute_sample_weights(labels, self.class_weights_)}
+
             # Check if Optuna should be used for hyperparameter optimization
             use_optuna = extra_param.get("USE_OPTUNA", False) if extra_param else False
             optuna_trials = extra_param.get("OPTUNA_TRIALS", 100) if extra_param else 100
@@ -2415,6 +2498,7 @@ class LearnModel:
                         cv=cv_search,
                         scoring="f1_weighted",
                         groups=groups_search,
+                        base_estimator=classifier,
                     )
                     selected_hyperparameters = dict(best_params)
                     optimization_method = "optuna"
@@ -2428,64 +2512,11 @@ class LearnModel:
                     )
                     _report(report, f"Best parameters: {best_params}")
 
-                    # Recreate classifier with best parameters
-                    if classifier_code == "GMM":
-                        from . import gmm_ridge
-
-                        model = gmm_ridge.ridge()
-                    elif classifier_code == "RF":
-                        from sklearn.ensemble import RandomForestClassifier
-
-                        model = RandomForestClassifier(**best_params)
-                    elif classifier_code == "SVM":
-                        from sklearn.svm import SVC
-
-                        model = SVC(**best_params, probability=True)
-                    elif classifier_code == "KNN":
-                        from sklearn.neighbors import KNeighborsClassifier
-
-                        model = KNeighborsClassifier(**best_params)
-                    elif classifier_code == "XGB":
-                        xgb_wrapper = _get_xgboost_wrapper()
-                        if xgb_wrapper is None:
-                            raise ImportError("XGBoost requires a usable scikit-learn runtime for label encoding")
-                        model = xgb_wrapper(**best_params)
-                    elif classifier_code == "CB":
-                        cb_wrapper = _get_catboost_wrapper()
-                        if cb_wrapper is None:
-                            raise ImportError("CatBoost requires a usable scikit-learn runtime for label encoding")
-                        model = cb_wrapper(**best_params)
-                    elif classifier_code == "ET":
-                        from sklearn.ensemble import ExtraTreesClassifier
-
-                        model = ExtraTreesClassifier(**best_params)
-                    elif classifier_code == "GBC":
-                        from sklearn.ensemble import GradientBoostingClassifier
-
-                        model = GradientBoostingClassifier(**best_params)
-                    elif classifier_code == "LR":
-                        from sklearn.linear_model import LogisticRegression
-
-                        model = LogisticRegression(**best_params)
-                    elif classifier_code == "NB":
-                        from sklearn.naive_bayes import GaussianNB
-
-                        model = GaussianNB(**best_params)
-                    elif classifier_code == "MLP":
-                        from sklearn.neural_network import MLPClassifier
-
-                        model = MLPClassifier(**best_params)
-                    else:
-                        _report(
-                            report,
-                            f"Unknown classifier code: {classifier_code}. Falling back to GridSearchCV.",
-                        )
-                        use_optuna = False
-
-                    if use_optuna:
-                        # Fit final model with best parameters
-                        model.fit(x, y)
-                        _report(report, "Final model training completed with Optuna parameters")
+                    # Rebuild from the seeded base classifier so reruns give the same model
+                    # and fixed settings (class weights, max_iter, probability...) are kept.
+                    model = sklearn_clone(classifier).set_params(**best_params)
+                    model.fit(x, y, **_weights_for(y))
+                    _report(report, "Final model training completed with Optuna parameters")
 
                 except Exception as e:
                     message = f"Optuna optimization failed: {e!s}"
@@ -2520,46 +2551,30 @@ class LearnModel:
                 grid_search_combinations = _param_grid_size(param_grid)
 
                 # Provide feedback about potentially long training time for SVM
-                if classifier == "SVM":
+                if classifier_code_input == "SVM":
                     _report(report, "Training SVM with GridSearchCV - this may take several minutes...")
 
                 try:
                     grid = GridSearchCV(classifier, param_grid=param_grid, cv=cv_search)
                     # Pass groups parameter if using StratifiedGroupKFold
                     fit_params = {} if groups_search is None else {"groups": groups_search}
+                    fit_params.update(_weights_for(y_search))
                     grid.fit(x_search, y_search, **fit_params)
 
                     _report(report, "GridSearchCV completed, fitting final model...")
                     model = grid.best_estimator_
-                    model.fit(x, y)
+                    model.fit(x, y, **_weights_for(y))
                     if hasattr(grid, "best_params_"):
                         selected_hyperparameters = dict(grid.best_params_)
                     optimization_method = "grid_search"
-                except MemoryError:
-                    _report(
-                        report,
-                        "Memory error during training. Try reducing the image size or using fewer training samples.",
-                    )
-                    if feedback == "gui":
-                        progress.reset()
-                    return
+                except MemoryError as e:
+                    raise InputDataError(
+                        "Not enough memory to train. Use fewer training samples or a smaller image."
+                    ) from e
                 except ValueError as e:
-                    _report(
-                        report,
-                        "Data validation error: "
-                        + str(e)
-                        + ". Check your training data for issues like empty classes or invalid values.",
-                    )
-                    if feedback == "gui":
-                        progress.reset()
-                    return
-                except Exception as e:
-                    _report(report, "Training error: " + str(e))
-                    if feedback == "gui":
-                        progress.reset()
-                    return
+                    raise InputDataError(f"The training data was rejected by {classifier_code_input}: {e}") from e
 
-            if isinstance(split_value, str):
+            if split_value in ("SLOO", "STAND"):
                 CM = []
                 testIndex = []
                 # Get save_dir from extra_param if available
@@ -2568,8 +2583,10 @@ class LearnModel:
                     X_train, X_test = X[train_index], X[test_index]
                     y_train, y_test = y[train_index], y[test_index]
 
-                    model.fit(X_train, y_train)
-                    X_pred = model.predict(X_test)
+                    # Evaluate on a copy: `model` stays fitted on all the training data.
+                    fold_model = sklearn_clone(model)
+                    fold_model.fit(X_train, y_train, **_weights_for(y_train))
+                    X_pred = fold_model.predict(X_test)
                     CM.append(confusion_matrix(y_test, X_pred))
                     testIndex.append(test_index)
                 for i, _j in enumerate(CM):
@@ -2641,6 +2658,19 @@ class LearnModel:
         if feedback == "gui":
             progress.prgBar.setValue(90)
 
+        self.shap_was_enabled, self.shap_sample_size = _extract_shap_settings(extra_param)
+        if self.shap_was_enabled:
+            self._compute_shap_importance(
+                model=model,
+                raster_path=raster_path,
+                X_train=x,
+                feature_names=None,
+                shap_output_path=extra_param.get("SHAP_OUTPUT"),
+                sample_size=self.shap_sample_size,
+                M=M,
+                m=m,
+            )
+
         if (vector_test_path or isinstance(split_value, int)) and (split_value != 100 or vector_test_path):
             # from sklearn.metrics import cohen_kappa_score,accuracy_score,f1_score
             # if classifier == 'GMM':
@@ -2651,17 +2681,19 @@ class LearnModel:
             conf.compute_confusion_matrix(yp, yt)
 
             if matrix_path is not None:
-                if not os.path.exists(os.path.dirname(matrix_path)):
-                    os.makedirs(os.path.dirname(matrix_path))
+                _ensure_parent_dir(matrix_path)
+                shown = set(np.ravel(yp).astype(int)) | set(np.ravel(yt).astype(int))
+                legend = [f"{number}={name}" for name, number in self.class_numbers.items() if number in shown]
                 np.savetxt(
                     matrix_path,
                     conf.confusion_matrix,
                     delimiter=",",
-                    header="Columns=prediction,Lines=reference.",
-                    fmt="%1.4d",
+                    header="\n".join(["Columns=prediction,Lines=reference.", *legend]),
+                    fmt="%d",
+                    encoding="utf-8",
                 )
 
-            if classifier != "GMM" and optimization_method == "grid_search" and selected_hyperparameters:
+            if optimization_method == "grid_search" and selected_hyperparameters:
                 for key, value in selected_hyperparameters.items():
                     _report(report, f"best {key} : {value}")
 
@@ -2677,22 +2709,6 @@ class LearnModel:
 
             for estim in res:
                 _report(report, f"{estim}: {res[estim]:.2f}")
-
-            self.shap_was_enabled, self.shap_sample_size = _extract_shap_settings(extra_param)
-            _report(
-                report,
-                f"DEBUG: SHAP config - enabled={self.shap_was_enabled}, sample_size={self.shap_sample_size}, "
-                f"extra_param_COMPUTE_SHAP={extra_param.get('COMPUTE_SHAP') if extra_param else 'N/A'}",
-            )
-            if self.shap_was_enabled:
-                self._compute_shap_importance(
-                    model=model,
-                    raster_path=raster_path,
-                    X_train=x if "x" in locals() else X,
-                    feature_names=None,
-                    shap_output_path=extra_param.get("SHAP_OUTPUT"),
-                    sample_size=self.shap_sample_size,
-                )
 
             if extra_param.get("GENERATE_REPORT_BUNDLE", False):
                 report_dir = str(extra_param.get("REPORT_OUTPUT_DIR", "")).strip()
@@ -2714,7 +2730,9 @@ class LearnModel:
                 cm_report = _confusion_matrix_from_labels(yt_report, yp_report, labels_order)
                 manual_map = _parse_label_map_text(str(extra_param.get("REPORT_LABEL_MAP", "")))
                 label_column = str(extra_param.get("REPORT_LABEL_COLUMN", "")).strip()
-                label_name_map = _build_label_name_map(vector_path, class_field, label_column, manual_map)
+                label_name_map = _build_label_name_map(
+                    vector_path, class_field, label_column, manual_map, self.class_numbers
+                )
                 class_names = [label_name_map.get(_value_key(v), str(v)) for v in labels_order]
                 metrics = _compute_metrics_from_cm(cm_report)
                 metrics["overall_accuracy_conf"] = conf.OA
@@ -2769,12 +2787,17 @@ class LearnModel:
         self.model = model
         self.M = M
         self.m = m
+        self.best_params = selected_hyperparameters
 
         if model_path is not None:
-            # Debug: log what we're saving
-            _report(report, f"Saving model with classifier: {classifier} (type: {type(classifier)})")
+            _ensure_parent_dir(model_path)
             with open(model_path, "wb") as output:
-                pickle.dump([model, M, m, str(classifier)], output)  # Ensure classifier is saved as string
+                # `classifier` holds the estimator by now; prediction needs the short code (GMM, SVM...).
+                saved = [model, M, m, classifier_code_input]
+                if self.class_numbers:  # added only when needed: older versions refuse a fifth item
+                    known = {int(number) for number in np.ravel(model.classes_)}
+                    saved.append({number: name for name, number in self.class_numbers.items() if number in known})
+                pickle.dump(saved, output)
 
         _report(report, int(10 * total))
         if feedback == "gui":
@@ -2833,6 +2856,8 @@ class LearnModel:
         feature_names: Optional[List[str]],
         shap_output_path: Optional[str],
         sample_size: int,
+        M: Optional[np.ndarray] = None,
+        m: Optional[np.ndarray] = None,
     ) -> None:
         """Compute SHAP feature importance and optionally create raster output.
 
@@ -2850,6 +2875,8 @@ class LearnModel:
             Path to save importance raster
         sample_size : int
             Number of samples for SHAP computation
+        M, m : np.ndarray, optional
+            Scaling bounds of the training data, applied to the pixels sampled from the raster
 
         """
         report = self.report
@@ -2865,15 +2892,18 @@ class LearnModel:
             if feature_names is None:
                 feature_names = [f"Band_{i + 1}" for i in range(n_features)]
 
+            # Training rows are grouped by class: shuffle so the samples cover every class
+            X_shuffled = X_train[np.random.RandomState(0).permutation(len(X_train))]
+
             # Create ModelExplainer
             explainer = ModelExplainer(
                 model=model,
                 feature_names=feature_names,
-                background_data=X_train[: min(100, len(X_train))],  # Use up to 100 samples as background
+                background_data=X_shuffled[:100],  # Use up to 100 samples as background
             )
 
             # Compute feature importance on training sample
-            sample_for_shap = X_train[: min(sample_size, len(X_train))]
+            sample_for_shap = X_shuffled[:sample_size]
             importance = explainer.get_feature_importance(
                 X_sample=sample_for_shap,
                 aggregate_method="mean_abs",
@@ -2902,6 +2932,7 @@ class LearnModel:
                     output_path=shap_output_path,
                     sample_size=sample_size,
                     progress_callback=shap_progress_callback if self.report.feedback else None,
+                    scaling=None if M is None else (M, m),
                 )
 
                 _report(report, f"Feature importance raster saved to: {shap_output_path}")
@@ -2957,7 +2988,7 @@ class LearnModel:
         _report(report, "Class distribution:")
         for cls, count in zip(unique, counts):
             pct = (count / len(Y)) * 100
-            _report(report, f"  Class {int(cls)}: {int(count)} samples ({pct:.1f}%)")
+            _report(report, f"  Class {self._class_label(cls)}: {int(count)} samples ({pct:.1f}%)")
         _report(report, f"  Imbalance ratio: {ratio:.2f}")
 
         # Recommend strategy if not already configured
@@ -3055,13 +3086,15 @@ class LearnModel:
 
         strategy = extra_param.get("CLASS_WEIGHT_STRATEGY", "balanced")
         custom_weights = extra_param.get("CUSTOM_CLASS_WEIGHTS")
+        if custom_weights:
+            custom_weights = {self.class_numbers.get(key, key): weight for key, weight in custom_weights.items()}
 
         try:
             weights = compute_class_weights(Y, strategy=strategy, custom_weights=custom_weights)
 
             _report(self.report, "Class weights computed:")
             for cls, weight in sorted(weights.items()):
-                _report(self.report, f"  Class {cls}: {weight:.4f}")
+                _report(self.report, f"  Class {self._class_label(cls)}: {weight:.4f}")
 
             return weights
 
@@ -3120,6 +3153,7 @@ class LearnModel:
         coords = None
         distance_matrix = None
         stand_ids = None
+        polygon_groups = None  # polygon IDs of the samples when CV_MODE is POLYGON_GROUP
         vector_test_path = None
 
         _report(self.report, "Learning model...")
@@ -3142,7 +3176,7 @@ class LearnModel:
                 self._setup_save_directory(extra_param["saveDir"])
 
             # Check for test vector
-            if isinstance(split_config, str) and split_config.endswith((".shp", ".sqlite")):
+            if isinstance(split_config, str) and split_config not in ("SLOO", "STAND"):
                 vector_test_path = split_config
 
             # Handle special roi reading
@@ -3153,11 +3187,14 @@ class LearnModel:
 
             # Standard rasterization approach
             if need_xy:
-                roi = rasterize(raster_path, vector_path, class_field)
+                sources = [vector_path, vector_test_path] if vector_test_path else [vector_path]
+                self.class_numbers = dataraster.read_text_classes(sources, class_field)
+                for name, number in self.class_numbers.items():
+                    _report(self.report, f"Class {number}: {name}")
+                roi = rasterize(raster_path, vector_path, class_field, self.class_numbers)
 
                 # Check CV mode for polygon-based cross-validation
                 cv_mode = extra_param.get("CV_MODE", "RANDOM_SPLIT") if extra_param else "RANDOM_SPLIT"
-                polygon_groups = None  # Will store polygon IDs if CV_MODE is POLYGON_GROUP
 
                 if split_config == "SLOO":
                     X, Y, coords, distance_matrix = self._prepare_sloo_data(raster_path, roi, extra_param, feedback)
@@ -3178,12 +3215,16 @@ class LearnModel:
 
                 # Handle test vector if specified
                 if vector_test_path:
-                    roi_test = rasterize(raster_path, vector_test_path, class_field)
+                    roi_test = rasterize(raster_path, vector_test_path, class_field, self.class_numbers)
                     Xt, yt = dataraster.get_samples_from_roi(raster_path, roi_test)
                     # Store test data for later use
                     self._test_data = (Xt, yt)
 
         return X, Y, coords, distance_matrix, stand_ids, polygon_groups, vector_test_path
+
+    def _class_label(self, value) -> str:
+        """Return the name of a class, or its number when it has no name."""
+        return next((name for name, number in self.class_numbers.items() if number == int(value)), f"{int(value)}")
 
     def _setup_save_directory(self, save_dir: str) -> None:
         """Create save directory and subdirectories."""
@@ -3241,20 +3282,12 @@ class LearnModel:
 
         try:
             # Rasterize the FID (Feature ID) field to get polygon IDs
-            import os
-            import shutil
-            import tempfile
-
             from osgeo import ogr
 
             _report(report, "Extracting polygon IDs for spatial cross-validation...")
 
             # Open vector file
-            vector_ds = ogr.Open(vector_path)
-            if vector_ds is None:
-                raise ValueError(f"Cannot open vector file: {vector_path}")
-
-            layer = vector_ds.GetLayer()
+            vector_ds, layer = dataraster.open_vector_layer(vector_path)  # vector_ds keeps the layer alive
 
             # Create temporary shapefile with FID field
             temp_dir = tempfile.mkdtemp()
@@ -3271,16 +3304,17 @@ class LearnModel:
 
             # Copy features and add FID
             layer.ResetReading()
-            for feature in layer:
+            # Number the polygons 1..n: FIDs can exceed the UInt16 raster range.
+            for polygon_number, feature in enumerate(layer, start=1):
                 new_feature = ogr.Feature(temp_layer.GetLayerDefn())
                 new_feature.SetGeometry(feature.GetGeometryRef())
-                new_feature.SetField("polygon_id", feature.GetFID())
+                new_feature.SetField("polygon_id", polygon_number)
                 temp_layer.CreateFeature(new_feature)
                 new_feature = None
 
             # Flush to disk
             temp_ds = None
-            vector_ds = None
+            del layer, vector_ds
 
             # Rasterize the polygon_id field
             polygon_id_raster = rasterize(raster_path, temp_vector, "polygon_id")
@@ -3321,37 +3355,68 @@ class LearnModel:
         if not insufficient:
             return
 
-        cls_msgs = ", ".join(f"{cls} ({count})" for cls, count in insufficient)
+        cls_msgs = ", ".join(f"{self._class_label(cls)} ({count})" for cls, count in insufficient)
         raise PolygonCoverageInsufficientError(
             "Polygon-based cross-validation requires each class to span "
             f"at least {min_polygons} polygons. Classes with too few polygons: {cls_msgs}.",
         )
 
-    def _handle_data_loading_error(self, error: Exception, class_field: str, feedback, progress) -> None:
-        """Handle data loading errors with appropriate error messages."""
-        if isinstance(error, ValueError) and ("could not convert" in str(error) or "invalid literal" in str(error)):
-            msg = (
-                f"Data type error: Unable to convert class values to numbers.\n"
-                f"Please ensure your {class_field} field contains only integer values (1, 2, 3, etc.)\n"
-                f"Error details: {error}"
-            )
-        else:
-            msg = (
-                f"Problem with getting samples from roi: {error}\n"
-                "Common causes:\n"
-                "- Shapefile and raster have different projections\n"
-                "- Invalid geometry in shapefile\n"
-                f"- Field '{class_field}' contains non-numeric values\n"
-                "- Memory issues with large datasets"
-            )
+    @staticmethod
+    def _split_train_test(Y, polygon_groups, train_percent, random_seed):
+        """Return (train, test) row indices, stratified by class.
 
-        _report(self.report, msg)
-        if progress and hasattr(progress, "reset"):
-            progress.reset()
+        With ``polygon_groups`` whole polygons are held out, so neighbouring pixels of one
+        polygon never end up on both sides. Every class keeps at least one unit for training,
+        and gives at least one to the test part when it has several.
+        """
+        rng = np.random.RandomState(random_seed)
+        labels = np.ravel(Y)
+        train_parts, test_parts = [], []
+        for cls in np.unique(labels):
+            rows = np.where(labels == cls)[0]
+            units = rows if polygon_groups is None else np.unique(polygon_groups[rows])
+            shuffled = units[rng.permutation(units.size)]
+            n_train = int(units.size * train_percent / 100.0)
+            n_train = max(1, min(n_train, units.size - 1))
+            if polygon_groups is None:
+                train_parts.append(shuffled[:n_train])
+                test_parts.append(shuffled[n_train:])
+            else:
+                in_train = np.isin(polygon_groups[rows], shuffled[:n_train])
+                train_parts.append(rows[in_train])
+                test_parts.append(rows[~in_train])
+        test_idx = np.concatenate(test_parts)
+        if test_idx.size == 0:
+            raise InputDataError(
+                "Every class has a single training polygon, so none can be kept aside to check the accuracy.\n"
+                "Draw at least two polygons per class, hold out pixels instead of polygons, "
+                "or turn the accuracy report off."
+            )
+        return np.concatenate(train_parts), test_idx
+
+    @staticmethod
+    def _data_loading_error_message(error: Exception, class_field: str) -> str:
+        """Explain in plain words why the training samples could not be read."""
+        if isinstance(error, InputDataError):
+            return str(error)
+        if isinstance(error, dataraster.NoTrainingPixelsError):
+            return (
+                "No training pixels were found.\n"
+                f"- The '{class_field}' field must hold class names, or class numbers above 0 (1, 2, 3...).\n"
+                "- The training polygons must overlap the image.\n"
+                "- Pixels without data (nodata) are ignored."
+            )
+        return f"Could not read the training samples: {error}"
+
+
+CLASS_NAMES_KEY = "DZETSAKA_CLASSES"  # metadata item of the output raster: JSON {class number: name}
 
 
 class ClassifyImage:
     """Classify a raster image from a trained model and optional mask."""
+
+    # {class number: name}, when the model was trained with names
+    class_names: Dict[int, str] = {}  # noqa: RUF012 - replaced, never changed
 
     def initPredict(
         self,
@@ -3374,65 +3439,14 @@ class ClassifyImage:
 
         self.report = Reporter.from_feedback(feedback, tag=LOG_TAG)
 
-        # Load model
         try:
             tree, M, m, classifier = self._load_model(model_path)
-        except FileNotFoundError as e:
-            _report(
-                self.report,
-                f"Model file not found: {model_path}\n"
-                f"Please check that the file exists and the path is correct.\n"
-                f"Error details: {e}",
-            )
-            return None
-        except (pickle.UnpicklingError, pickle.PickleError) as e:
-            _report(
-                self.report,
-                f"Model file is corrupted or incompatible: {model_path}\n"
-                f"The model file may have been created with a different version of dzetsaka or Python.\n"
-                f"Try retraining your model or use a different model file.\n"
-                f"Error details: {e}",
-            )
-            return None
-        except ValueError as e:
-            _report(
-                self.report,
-                f"Invalid model file format: {model_path}\n"
-                f"The model file structure is not recognized by dzetsaka.\n"
-                f"Error details: {e}",
-            )
-            return None
         except Exception as e:
-            error_details = f"Unexpected error while loading model {model_path}\n"
-            error_details += f"Error type: {type(e).__name__}\n"
-            error_details += f"Error details: {e}\n"
-            error_details += "Please check the QGIS log for more details and consider reporting this issue."
+            raise InputDataError(
+                f"Could not load the model file {model_path}: {e}\n"
+                "It may come from another version of dzetsaka or scikit-learn. Train it again."
+            ) from e
 
-            _report(self.report, error_details)
-
-            # Show GitHub issue popup for unexpected errors
-            if feedback == "gui":
-                self._show_github_issue_popup(
-                    "Model Loading Error",
-                    f"Error type: {type(e).__name__}",
-                    str(e),
-                    f"Model path: {model_path}",
-                )
-            return None
-
-        # Create temporary directory for processing
-        try:
-            temp_folder = tempfile.mkdtemp()
-            os.path.join(temp_folder, "temp.tif")
-        except Exception as e:
-            _report(self.report, f"Cannot create temp file: {e}")
-            return None
-            # Process the data
-        # Validate model components
-        if not all(var is not None for var in [tree, M, m, classifier]):
-            _report(self.report, "Model variables not properly loaded")
-            return None
-        # try:
         return self.predict_image(
             raster_path,
             output_path,
@@ -3445,8 +3459,6 @@ class ClassifyImage:
             classifier=classifier,
             feedback=feedback,
         )
-        # except:
-        #   QgsMessageLog.logMessage("Problem while predicting "+raster_path+" in temp"+rasterTemp)
 
     def _load_model(self, model_path: str) -> Tuple[Any, np.ndarray, np.ndarray, str]:
         """Load pickled model with proper error handling.
@@ -3477,16 +3489,11 @@ class ClassifyImage:
                 model_data = pickle.load(model_file)  # nosec B301
 
             # Validate model data structure
-            if not isinstance(model_data, (list, tuple)) or len(model_data) != 4:
-                raise ValueError("Invalid model file format. Expected 4 components.")
+            if not isinstance(model_data, (list, tuple)) or len(model_data) not in (4, 5):
+                raise ValueError("Invalid model file format. Expected 4 or 5 components.")
 
-            tree, M, m, classifier = model_data
-
-            # Debug: log what we loaded
-            _report(
-                self.report,
-                f"Loaded model data: tree={type(tree)}, M={type(M)}, m={type(m)}, classifier='{classifier}' (type: {type(classifier)})",
-            )
+            tree, M, m, classifier = model_data[:4]
+            self.class_names = model_data[4] if len(model_data) == 5 else {}  # {class number: name}
 
             # Basic validation of components
             if tree is None:
@@ -3496,12 +3503,13 @@ class ClassifyImage:
             if not isinstance(classifier, str):
                 raise ValueError(f"Classifier must be a string, got {type(classifier)}: {classifier}")
 
+            # Models saved up to 5.1.1 store the estimator's repr instead of the short code.
+            if classifier.startswith("SVC("):
+                classifier = "SVM"
             return tree, M, m, classifier
 
-        except pickle.UnpicklingError as e:
-            raise pickle.UnpicklingError(f"Corrupted model file: {e}") from e
-        except Exception as e:
-            raise Exception(f"Failed to load model: {e}") from e
+        except (pickle.UnpicklingError, EOFError) as e:
+            raise pickle.UnpicklingError(f"corrupted or empty file ({e})") from e
 
     def scale(
         self,
@@ -3604,9 +3612,7 @@ class ClassifyImage:
                 raise RuntimeError(f"Cannot open mask: {mask_path}")
             # Check size
             if (raster.RasterXSize != mask.RasterXSize) or (raster.RasterYSize != mask.RasterYSize):
-                # fix_print_with_import
-                print("Image and mask should be of the same size")
-                exit()
+                raise InputDataError("The mask must have the same size as the image.")
         if SCALE is not None:
             M, m = np.asarray(SCALE[0]), np.asarray(SCALE[1])
 
@@ -3614,6 +3620,12 @@ class ClassifyImage:
         d = raster.RasterCount
         nc = raster.RasterXSize
         nl = raster.RasterYSize
+
+        if SCALE is not None and d != M.size:
+            raise InputDataError(
+                f"This model was trained on {M.size} bands but the image has {d}. "
+                "Use an image with the same bands, in the same order, as the training image."
+            )
 
         # Provide feedback for multi-band images
         if d > 3:
@@ -3630,20 +3642,33 @@ class ClassifyImage:
         Projection = raster.GetProjection()
 
         # Initialize the output
-        if not os.path.exists(os.path.dirname(output_path)):
-            os.makedirs(os.path.dirname(output_path))
+        _ensure_parent_dir(output_path)
 
         driver = gdal.GetDriverByName("GTiff")
 
-        dtype = gdal.GDT_UInt16 if np.amax(model.classes_) > 255 else gdal.GDT_Byte
+        max_class = np.amax(model.classes_)
+        dtype = gdal.GDT_UInt16 if max_class > 255 else gdal.GDT_Byte
+        # The output is unsigned: a value such as -9999 cannot be stored, GIS software would
+        # show unclassified pixels as a class. 0 is never a class number.
+        if not 0 <= NODATA <= (65535 if dtype == gdal.GDT_UInt16 else 255):
+            NODATA = 0
 
         dst_ds = driver.Create(output_path, nc, nl, 1, dtype)
+        if dst_ds is None:
+            raise InputDataError(f"Cannot write the output raster: {output_path}")
         dst_ds.SetGeoTransform(GeoTransform)
         dst_ds.SetProjection(Projection)
         out = dst_ds.GetRasterBand(1)
+        class_names = self.class_names
+        if class_names:
+            # In the file itself for the legend in QGIS, and as category names for other software
+            dst_ds.SetMetadataItem(CLASS_NAMES_KEY, json.dumps(class_names))
+            out.SetCategoryNames([class_names.get(number, "") for number in range(max(class_names) + 1)])
 
-        if classifier != "GMM":
-            nClass = len(model.classes_)
+        nClass = len(model.classes_)
+        if confidenceMapPerClass and classifier == "GMM":
+            _report(self.report, "Warning: per-class confidence is not available with GMM; it is skipped.")
+            confidenceMapPerClass = None
         if confidenceMap:
             dst_confidenceMap = driver.Create(confidenceMap, nc, nl, 1, gdal.GDT_Int16)
             dst_confidenceMap.SetGeoTransform(GeoTransform)
@@ -3673,7 +3698,17 @@ class ClassifyImage:
             feedback.setProgressText(progress_text)
             feedback.setProgress(0)
 
+        is_canceled = getattr(feedback, "isCanceled", None)
         for i in range(0, nl, y_block_size):
+            if callable(is_canceled) and is_canceled():
+                _report(self.report, "Classification canceled; removing the incomplete output.")
+                out = out_confidenceMap = out_confidenceMapPerClass = None
+                dst_ds = dst_confidenceMap = dst_confidenceMapPerClass = None
+                for partial in (output_path, confidenceMap, confidenceMapPerClass):
+                    if partial and os.path.exists(partial):
+                        with contextlib.suppress(OSError):
+                            os.remove(partial)
+                return None
             if "lastBlock" not in locals():
                 lastBlock = i
             if int(lastBlock / total * 100) != int(i / total * 100):
@@ -3690,41 +3725,18 @@ class ClassifyImage:
                 # Load the data efficiently
                 X = self._load_block_data(raster, d, j, i, cols, lines, feedback)
                 if X is None:
-                    continue
+                    raise RuntimeError(f"Could not read the image near column {j}, row {i}.")
 
-                # Do the prediction
-                band_temp = raster.GetRasterBand(1)
-                nodata_temp = band_temp.GetNoDataValue()
-                if nodata_temp is None:
-                    nodata_temp = -9999
-
-                if mask is None:
-                    band_temp = raster.GetRasterBand(1)
-                    mask_temp = band_temp.ReadAsArray(j, i, cols, lines).reshape(cols * lines)
-                    temp_nodata = np.where(mask_temp != nodata_temp)[0]
-                    # t = np.where((mask_temp!=0) & (X[:,0]!=NODATA))[0]
-                    t = np.where(X[:, 0] != nodata_temp)[0]
-                    yp = np.zeros((cols * lines,))
-                    # K = np.zeros((cols*lines,))
-                    if confidenceMapPerClass or (confidenceMap and classifier != "GMM"):
-                        K = np.zeros((cols * lines, nClass))
-                        K[:, :] = -1
-                    else:
-                        K = np.zeros(cols * lines)
-                        K[:] = -1
-
+                # Predict only pixels that hold data in every band and are inside the mask
+                valid = dataraster.valid_pixels(X, raster.GetRasterBand(1).GetNoDataValue())
+                if mask is not None:
+                    valid &= mask.GetRasterBand(1).ReadAsArray(j, i, cols, lines).reshape(cols * lines) != 0
+                t = np.where(valid)[0]
+                yp = np.full(cols * lines, NODATA, dtype=float)
+                if confidenceMapPerClass or (confidenceMap and classifier != "GMM"):
+                    K = np.full((cols * lines, nClass), -1.0)
                 else:
-                    mask_temp = mask.GetRasterBand(1).ReadAsArray(j, i, cols, lines).reshape(cols * lines)
-                    t = np.where((mask_temp != 0) & (X[:, 0] != nodata_temp))[0]
-                    yp = np.zeros((cols * lines,))
-                    yp[:] = NODATA
-                    # K = np.zeros((cols*lines,))
-                    if confidenceMapPerClass or (confidenceMap and classifier != "GMM"):
-                        K = np.ones((cols * lines, nClass))
-                        K = np.negative(K)
-                    else:
-                        K = np.zeros(cols * lines)
-                        K = np.negative(K)
+                    K = np.full(cols * lines, -1.0)
 
                 if t.size > 0:
                     if confidenceMap and classifier == "GMM":
@@ -3752,7 +3764,7 @@ class ClassifyImage:
                 out.FlushCache()
 
                 if confidenceMap and classifier == "GMM":
-                    K *= 100
+                    K[t] *= 100
                     out_confidenceMap.WriteArray(K.reshape(lines, cols), j, i)
                     out_confidenceMap.SetNoDataValue(-1)
                     out_confidenceMap.FlushCache()
@@ -3794,6 +3806,14 @@ class ClassifyImage:
         x_block_size = block_sizes[0]
         y_block_size = block_sizes[1]
         del band
+
+        # Files are often stored in one-line strips. Predicting so few pixels at a time costs far
+        # more in model call overhead than in work, so group blocks. Not too many:
+        # progress is shown, and cancelling is possible, between blocks only.
+        target_pixels = max(1, min(250_000, (_get_available_memory_mb() * 1024 * 1024) // (64 * num_bands)))
+        x_repeat = max(1, min(-(-raster.RasterXSize // x_block_size), target_pixels // (x_block_size * y_block_size)))
+        x_block_size *= x_repeat
+        y_block_size *= max(1, target_pixels // (x_block_size * y_block_size))
 
         # Memory optimization for large multi-band images
         if num_bands > 3:
@@ -3849,19 +3869,6 @@ class ClassifyImage:
         except Exception as e:
             _report(self.report, f"Error loading block data: {e}")
             return None
-
-    def _show_github_issue_popup(self, error_title, error_type, error_message, context):
-        """Show standardized compact issue popup."""
-        try:
-            show_issue_popup(
-                error_title=error_title,
-                error_type=error_type,
-                error_message=error_message,
-                context=context,
-                parent=None,
-            )
-        except Exception as e:
-            _report(self.report, f"Could not show GitHub issue popup: {e}")
 
 
 class ConfusionMatrix:
@@ -3924,6 +3931,7 @@ def rasterize(
     raster_path: Optional[str] = None,
     shapefile_path: Optional[str] = None,
     class_field: Optional[str] = None,
+    class_numbers: Optional[Dict[str, int]] = None,
 ) -> str:
     """Rasterize vector data to match raster extent and resolution.
 
@@ -3935,6 +3943,8 @@ def rasterize(
         Vector shapefile path
     class_field : str
         Attribute field to rasterize
+    class_numbers : dict, optional
+        Number to write for each class name, when the field holds text
 
     Returns
     -------
@@ -3949,26 +3959,25 @@ def rasterize(
     if not class_field:
         raise ValueError("class_field is required")
 
-    if not os.path.exists(raster_path):
-        raise FileNotFoundError(f"Raster file not found: {raster_path}")
-    if not os.path.exists(shapefile_path):
-        raise FileNotFoundError(f"Shapefile not found: {shapefile_path}")
-
     fd, filename = tempfile.mkstemp(suffix=".tif")
     os.close(fd)
 
+    data, dst_ds, shp, lyr = None, None, None, None
+    numbered_folder = None
     try:
+        if class_numbers:
+            numbered_folder = tempfile.mkdtemp(prefix="dzetsaka_classes_")
+            numbered_path = os.path.join(numbered_folder, "classes.gpkg")
+            dataraster.write_class_numbers(shapefile_path, class_field, class_numbers, numbered_path)
+            shapefile_path, class_field = numbered_path, "class_number"
+
         data = gdal.Open(raster_path, gdal.GA_ReadOnly)
         if data is None:
             raise RuntimeError(f"Cannot open raster: {raster_path}")
 
-        shp = ogr.Open(shapefile_path)
-        if shp is None:
-            raise RuntimeError(f"Cannot open shapefile: {shapefile_path}")
-
-        lyr = shp.GetLayer()
-        if lyr is None:
-            raise RuntimeError(f"Cannot access layer in shapefile: {shapefile_path}")
+        shp, lyr = dataraster.open_vector_layer(shapefile_path)  # noqa: F841 - keeps the dataset alive
+        if lyr.GetLayerDefn().GetFieldIndex(class_field) < 0:
+            raise RuntimeError(f"Field '{class_field}' not found in {shapefile_path}")
 
         driver = gdal.GetDriverByName("GTiff")
         dst_ds = driver.Create(filename, data.RasterXSize, data.RasterYSize, 1, gdal.GDT_UInt16)
@@ -3993,6 +4002,8 @@ def rasterize(
         raise RuntimeError(f"Rasterization error: {e}") from e
     finally:
         # Ensure GDAL objects are properly closed
-        data, dst_ds, shp, lyr = None, None, None, None
+        data, dst_ds, shp, lyr = None, None, None, None  # noqa: F841
+        if numbered_folder:
+            shutil.rmtree(numbered_folder, ignore_errors=True)
 
     return filename

@@ -71,7 +71,8 @@ class ConfusionMatrix:
         """
         # Initialization
         n = yp.size
-        C = int(yr.max())
+        # A class can be predicted without being in the reference (none of its samples were held out)
+        C = int(max(yr.max(), yp.max()))
         self.confusion_matrix = np.zeros((C, C))
 
         # Compute confusion matrix
@@ -90,7 +91,8 @@ class ConfusionMatrix:
         try:
             nl = np.sum(self.confusion_matrix, axis=1, dtype=float)
             nc = np.sum(self.confusion_matrix, axis=0, dtype=float)
-            self.F1mean = 2 * np.mean(np.divide(np.diag(self.confusion_matrix), (nl + nc)))
+            present = (nl + nc) > 0  # class numbers may have gaps (1, 3, 9)
+            self.F1mean = 2 * np.mean(np.diag(self.confusion_matrix)[present] / (nl + nc)[present])
         except BaseException:
             self.F1mean = 0
 

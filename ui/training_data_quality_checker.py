@@ -41,6 +41,8 @@ except ImportError:
     except ImportError:
         ogr = None  # type: ignore[assignment]
 
+from dzetsaka.infrastructure.geo.vector_split import open_vector_layer
+
 # Import theme support
 try:
     from .theme_support import ThemeAwareWidget
@@ -165,7 +167,7 @@ class TrainingDataQualityChecker(ThemeAwareWidget, QDialog):
         else:
             # No issues found
             success_group = QGroupBox()
-            success_group.setStyleSheet("background-color: #d4edda; border: 1px solid #c3e6cb; border-radius: 4px;")
+            success_group.setStyleSheet("color: #155724; background-color: #d4edda; border: 1px solid #c3e6cb; border-radius: 4px;")
             success_layout = QVBoxLayout(success_group)
             success_layout.setContentsMargins(8, 8, 8, 8)
             success_layout.setSpacing(4)
@@ -281,7 +283,6 @@ class TrainingDataQualityChecker(ThemeAwareWidget, QDialog):
                 border-radius: 6px;
                 margin-top: 4px;
                 padding: 6px;
-                background-color: #f9f9f9;
             }}
         """)
 
@@ -296,7 +297,7 @@ class TrainingDataQualityChecker(ThemeAwareWidget, QDialog):
         # Description
         desc_label = QLabel(issue.description)
         desc_label.setWordWrap(True)
-        desc_label.setStyleSheet("color: #555; margin-left: 8px;")
+        desc_label.setStyleSheet("margin-left: 8px;")
         layout.addWidget(desc_label)
 
         # Recommendation
@@ -324,26 +325,15 @@ class TrainingDataQualityChecker(ThemeAwareWidget, QDialog):
             return
 
         # Open vector file
-        ds = ogr.Open(self.vector_path)
-        if ds is None:
+        try:
+            _ds, layer = open_vector_layer(self.vector_path)  # _ds keeps the layer alive
+        except RuntimeError as exc:
             self.issues.append(
                 DataQualityIssue(
                     DataQualityIssue.SEVERITY_CRITICAL,
                     "Cannot Open Vector File",
-                    f"Unable to open vector dataset: {self.vector_path}",
+                    str(exc),
                     "Check that the file path is correct and the file is not corrupted.",
-                )
-            )
-            return
-
-        layer = ds.GetLayer()
-        if layer is None:
-            self.issues.append(
-                DataQualityIssue(
-                    DataQualityIssue.SEVERITY_CRITICAL,
-                    "No Layer Found",
-                    "Vector dataset contains no layers.",
-                    "Ensure the vector file has a valid layer.",
                 )
             )
             return

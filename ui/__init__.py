@@ -9,9 +9,7 @@ from __future__ import annotations
 
 __all__ = [
     "ClassificationDashboardDock",
-    "ClassificationSetupDialog",
     "check_dependency_availability",
-    "AlgorithmComparisonPanel",
     "ValidatedSpinBox",
     "ValidatedDoubleSpinBox",
     "ValidatedLineEdit",
@@ -22,9 +20,7 @@ __all__ = [
 
 _EXPORT_TO_MODULE = {
     "ClassificationDashboardDock": ".dashboard_widget",
-    "ClassificationSetupDialog": ".dashboard_widget",
     "check_dependency_availability": ".dashboard_widget",
-    "AlgorithmComparisonPanel": ".comparison_panel",
     "ValidatedSpinBox": ".validated_widgets",
     "ValidatedDoubleSpinBox": ".validated_widgets",
     "ValidatedLineEdit": ".validated_widgets",
@@ -35,11 +31,9 @@ _EXPORT_TO_MODULE = {
 _KNOWN_SUBMODULES = {
     "classification_workflow_ui",
     "dashboard_widget",
-    "comparison_panel",
     "validated_widgets",
     "recipe_recommender",
     "recommendation_dialog",
-    "results_explorer_dock",
 }
 
 

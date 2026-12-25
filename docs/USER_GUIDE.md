@@ -7,7 +7,7 @@ Welcome to dzetsaka! This guide will help you get started with remote sensing im
 - [Quick Start](#quick-start)
 - [Interface Overview](#interface-overview)
 - [Basic Workflow](#basic-workflow)
-- [Using the Wizard](#using-the-wizard)
+- [Recipes](#recipes)
 - [Algorithm Selection](#algorithm-selection)
 - [Advanced Features](#advanced-features)
 - [Tips & Best Practices](#tips--best-practices)
@@ -18,42 +18,34 @@ Welcome to dzetsaka! This guide will help you get started with remote sensing im
 
 1. **Load your data** into QGIS:
    - Raster layer (satellite/aerial image)
-   - Vector layer with training polygons (each polygon labeled with a class number)
+   - Vector layer with training polygons (each polygon labeled with a class name or number)
 
 2. **Open dzetsaka**: `Plugins → dzetsaka → Classification tool`
 
 3. **Configure**:
    - Input raster: Select your image
    - Training layer: Select your vector file
-   - Field: Select column with class numbers (e.g., 1=forest, 2=water, 3=urban)
+   - Field: Select the column with the classes: names (forest, water, urban) or numbers above 0
    - Algorithm: Choose "Random Forest" (good default)
    - Output raster: Choose save location
 
-4. **Click "Train & Classify"** - Done!
+4. **Click "Run classification"** - Done!
 
 ## Interface Overview
 
-### Classic Dock Widget
+The dzetsaka panel holds everything:
 
-The main interface with all options visible:
+- **Image** and **Training data**: layers of the project, or files opened with "…"
+- **Class field**: the field with the class names or numbers. The number of classes is written below it, and **List…** shows
+  every class with its number of polygons. ⚠ marks the classes with too little data to check their accuracy
+  - With names, dzetsaka numbers the classes from 1 in alphabetical order. The map holds the numbers; the names are
+    in its legend, in the report and in the saved model, so they also show on other images classified with it
+- **Algorithm**: one of the 11 algorithms, or **Use a saved model…**
+- **Save map as**: leave it empty for a temporary file
+- **Accuracy report**: keeps part of the training data aside to check the result
+- **More options**: recipe, confidence map, tuning, rare classes, band importance, saving the model
 
-- **Input Data Section**: Select raster, training vector, and class field
-- **Algorithm Section**: Choose from 11 ML algorithms
-- **Advanced Options** (collapsible): Hyperparameters, validation split, optimization
-- **Output Section**: Save locations for model, confusion matrix, confidence map
-- **Action Buttons**: Train, Classify, Train & Classify
-
-### Wizard Interface
-
-Step-by-step guided workflow:
-
-- **Page 1 - Data**: Select inputs
-- **Page 2 - Algorithm**: Choose classifier
-- **Page 3 - Advanced**: Optional features (Optuna, SMOTE, SHAP)
-- **Page 4 - Output**: Save locations
-- **Page 5 - Review**: Confirm and execute
-
-Access: Click the **Wizard** button in the dock widget
+When something is missing or wrong, the panel says what, and **Run classification** is disabled.
 
 ## Basic Workflow
 
@@ -75,61 +67,32 @@ Access: Click the **Wizard** button in the dock widget
 | 4  | 3     | Urban  |
 ```
 
-### 2. Train a Model
+### 2. Classify
 
-**Option A: Train Only**
-1. Configure inputs
-2. Set validation split (e.g., 50% for training, 50% for validation)
-3. Click **Train**
-4. Review confusion matrix
-5. Save model (.npz file)
-
-**Option B: Train & Classify**
-1. Configure inputs and outputs
-2. Click **Train & Classify**
-3. Classified raster is automatically created
+1. Fill in the panel and click **Run classification**
+2. The map is added to the project, and the accuracy report opens
+3. To reuse the model later, fill **Save model as** under **More options** before running
 
 ### 3. Classify New Images
 
-Use a saved model on different images:
+1. In **Algorithm**, choose **Use a saved model…** and select the file
+2. Choose the new image and click **Run classification**
 
-1. Click **Classify** tab
-2. Select saved model (.npz file)
-3. Select new raster to classify
-4. Click **Classify**
+For many images, use `Plugins → dzetsaka → Batch Classification...`
 
 **Requirements:**
 - New image must have same number of bands as training image
 - Same band order and wavelengths recommended
 
-## Using the Wizard
+## Recipes
 
-### Recipe System
-
-Save your configurations as **recipes** for reuse:
-
-1. **Save Recipe**:
-   - Configure wizard
-   - Click "Save Recipe" button
-   - Enter name and description
-   - Recipe saved for future use
-
-2. **Load Recipe**:
-   - Click "Load Recipe" button
-   - Select from gallery
-   - Configuration applied instantly
-
-3. **Share Recipes**:
-   - Export as JSON file
-   - Share with colleagues
-   - Import on other machines
+A recipe is a set of options. Choose one under **More options → Recipe**; **Manage…** creates, imports and exports them.
 
 ### Built-in Recipes
 
 - **Fast (Default)**: Random Forest with sensible defaults
 - **CatBoost Quick**: High accuracy with minimal tuning
 - **Precision Mode**: Extra Trees with cross-validation
-- *(Download more from recipe gallery)*
 
 ## Algorithm Selection
 

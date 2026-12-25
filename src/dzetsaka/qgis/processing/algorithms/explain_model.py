@@ -9,6 +9,7 @@ import pickle  # nosec B403
 
 from qgis.core import (
     QgsProcessingAlgorithm,
+    QgsProcessingException,
     QgsProcessingParameterFile,
     QgsProcessingParameterNumber,
     QgsProcessingParameterRasterDestination,
@@ -17,7 +18,6 @@ from qgis.core import (
 from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtGui import QIcon
 
-from dzetsaka.logging import show_error_dialog
 from dzetsaka.qgis.processing import metadata_helpers
 
 # Try to import SHAP explainer
@@ -55,7 +55,7 @@ important for classification.
 
 <h3>Requirements</h3>
 - SHAP library must be installed: pip install shap>=0.41.0
-- A trained dzetsaka model (.model file)
+- A trained dzetsaka model file
 - The same raster image used for training
 
 <h3>Output</h3>
@@ -104,8 +104,7 @@ All dzetsaka algorithms are supported:
         self.addParameter(
             QgsProcessingParameterFile(
                 self.INPUT_MODEL,
-                self.tr("Trained model file (.model)"),
-                extension="model",
+                self.tr("Trained model file"),
             ),
         )
 
@@ -135,16 +134,10 @@ All dzetsaka algorithms are supported:
         """Process the algorithm with given parameters."""
         # Check if SHAP is available
         if not SHAP_AVAILABLE:
-            feedback.reportError(
+            raise QgsProcessingException(
                 "SHAP library is not installed. "
-                "Please install it using: pip install shap>=0.41.0\n"
-                "Or install dzetsaka with explainability support: pip install dzetsaka[explainability]",
+                "Install it from the dzetsaka panel, or with: pip install shap>=0.41.0"
             )
-            show_error_dialog(
-                "dzetsaka Explain Model Error",
-                "SHAP library is not installed. Install shap>=0.41.0 or dzetsaka[explainability].",
-            )
-            return {}
 
         # Get parameters
         model_path = self.parameterAsFile(parameters, self.INPUT_MODEL, context)
@@ -167,28 +160,25 @@ All dzetsaka algorithms are supported:
             # Extract model components
             if isinstance(model_data, (list, tuple)) and len(model_data) >= 4:
                 model = model_data[0]
-                model_data[1]  # Max scaling values (not used for SHAP)
-                model_data[2]  # Min scaling values (not used for SHAP)
+                scaling = (model_data[1], model_data[2])  # max and min per band of the training data
                 classifier_code = model_data[3]
                 feedback.pushInfo(f"Loaded {classifier_code} model successfully")
             else:
-                feedback.reportError("Invalid model file format")
-                show_error_dialog("dzetsaka Explain Model Error", "Invalid model file format.")
-                return {}
+                raise QgsProcessingException("Invalid model file format")
 
-        except FileNotFoundError:
-            feedback.reportError(f"Model file not found: {model_path}")
-            show_error_dialog("dzetsaka Explain Model Error", f"Model file not found: {model_path}")
-            return {}
+        except QgsProcessingException:
+            raise
+        except FileNotFoundError as e:
+            raise QgsProcessingException(f"Model file not found: {model_path}") from e
         except Exception as e:
-            feedback.reportError(f"Failed to load model: {e!s}")
-            show_error_dialog("dzetsaka Explain Model Error", f"Failed to load model: {e!s}")
-            return {}
+            raise QgsProcessingException(f"Failed to load model: {e!s}") from e
 
         # Get raster information
         raster_path = raster_layer.source()
         n_bands = raster_layer.bandCount()
         feedback.pushInfo(f"Raster has {n_bands} bands")
+        if scaling[0] is not None and len(scaling[0]) != n_bands:
+            raise QgsProcessingException(f"The model was trained on {len(scaling[0])} bands, this raster has {n_bands}.")
 
         # Generate feature names
         feature_names = [f"Band_{i + 1}" for i in range(n_bands)]
@@ -202,9 +192,7 @@ All dzetsaka algorithms are supported:
                 background_data=None,  # Will be sampled from raster
             )
         except Exception as e:
-            feedback.reportError(f"Failed to create explainer: {e!s}")
-            show_error_dialog("dzetsaka Explain Model Error", f"Failed to create explainer: {e!s}")
-            return {}
+            raise QgsProcessingException(f"Failed to create explainer: {e!s}") from e
 
         # Generate importance raster
         feedback.pushInfo("Computing SHAP feature importance...")
@@ -221,6 +209,7 @@ All dzetsaka algorithms are supported:
                 output_path=output_path,
                 sample_size=sample_size,
                 progress_callback=progress_callback,
+                scaling=scaling,
             )
 
             feedback.pushInfo(f"Feature importance raster created: {output_path}")
@@ -233,17 +222,9 @@ All dzetsaka algorithms are supported:
             return {self.OUTPUT_IMPORTANCE: output_path}
 
         except Exception as e:
-            feedback.reportError(f"SHAP computation failed: {e!s}")
-            feedback.reportError("This may be due to:")
-            feedback.reportError("- Insufficient memory (try reducing sample_size)")
-            feedback.reportError("- Model incompatibility")
-            feedback.reportError("- Raster dimension mismatch")
-            show_error_dialog(
-                "dzetsaka Explain Model Error",
-                "SHAP computation failed. This may be due to insufficient memory, model incompatibility, "
-                "or raster dimension mismatch. Check the QGIS log for details.",
-            )
-            return {}
+            raise QgsProcessingException(
+                f"SHAP computation failed: {e!s}. If memory ran out, reduce the number of pixels to sample."
+            ) from e
 
     def tr(self, string):
         """Translate string using Qt's translation system."""
