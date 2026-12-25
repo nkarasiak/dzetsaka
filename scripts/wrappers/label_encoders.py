@@ -46,7 +46,7 @@ except ImportError:
 # Only define these classes if sklearn is available
 if SKLEARN_AVAILABLE:
 
-    class XGBLabelWrapper(BaseEstimator, ClassifierMixin):
+    class XGBLabelWrapper(ClassifierMixin, BaseEstimator):
         """Wrapper for XGBoost that handles sparse label encoding/decoding.
 
         This wrapper automatically encodes sparse class labels (e.g., 0, 1, 3, 5)
@@ -73,7 +73,7 @@ if SKLEARN_AVAILABLE:
             self.label_encoder = LabelEncoder()
             self.xgb_classifier = None
 
-        def fit(self, X, y):
+        def fit(self, X, y, sample_weight=None):
             """Fit the XGBoost classifier with label encoding.
 
             Parameters
@@ -82,6 +82,8 @@ if SKLEARN_AVAILABLE:
                 Training data
             y : array-like of shape (n_samples,)
                 Target values (can be sparse/non-continuous)
+            sample_weight : array-like of shape (n_samples,), optional
+                Weight of each training sample
 
             Returns
             -------
@@ -96,7 +98,7 @@ if SKLEARN_AVAILABLE:
 
             y_encoded = self.label_encoder.fit_transform(y)
             self.xgb_classifier = XGBClassifier(**self.xgb_params)
-            self.xgb_classifier.fit(X, y_encoded)
+            self.xgb_classifier.fit(X, y_encoded, sample_weight=sample_weight)
             return self
 
         def predict(self, X):
@@ -148,7 +150,7 @@ if SKLEARN_AVAILABLE:
                 self.xgb_classifier.set_params(**params)
             return self
 
-    class CBClassifierWrapper(BaseEstimator, ClassifierMixin):
+    class CBClassifierWrapper(ClassifierMixin, BaseEstimator):
         """Wrapper for CatBoost that handles sparse label encoding/decoding.
 
         This wrapper automatically encodes sparse class labels (e.g., 0, 1, 3, 5)
@@ -173,7 +175,7 @@ if SKLEARN_AVAILABLE:
             self.label_encoder = LabelEncoder()
             self.cb_classifier = None
 
-        def fit(self, X, y):
+        def fit(self, X, y, sample_weight=None):
             """Fit the CatBoost classifier with label encoding.
 
             Parameters
@@ -182,6 +184,8 @@ if SKLEARN_AVAILABLE:
                 Training data
             y : array-like of shape (n_samples,)
                 Target values (can be sparse/non-continuous)
+            sample_weight : array-like of shape (n_samples,), optional
+                Weight of each training sample
 
             Returns
             -------
@@ -196,7 +200,7 @@ if SKLEARN_AVAILABLE:
 
             y_encoded = self.label_encoder.fit_transform(y)
             self.cb_classifier = CatBoostClassifier(**self.cb_params)
-            self.cb_classifier.fit(X, y_encoded)
+            self.cb_classifier.fit(X, y_encoded, sample_weight=sample_weight)
             return self
 
         def predict(self, X):

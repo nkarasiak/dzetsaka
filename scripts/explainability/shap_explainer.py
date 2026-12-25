@@ -91,8 +91,9 @@ def _safe_tqdm_environment():
 
 # Try to import from dzetsaka modules
 try:
+    from dzetsaka.domain.exceptions import ClassificationError, DependencyError, OutputError
+
     from .. import function_dataraster as dataraster
-    from ..domain.exceptions import ClassificationError, DependencyError, OutputError
 except ImportError:
     # Standalone usage without QGIS
     import sys
@@ -105,7 +106,6 @@ except ImportError:
 
     try:
         import function_dataraster as dataraster
-
         from domain.exceptions import ClassificationError, DependencyError, OutputError
     except ImportError:
         # Create minimal fallback exceptions if not available
@@ -434,6 +434,7 @@ class ModelExplainer:
         sample_size: int = 1000,
         aggregate_method: str = "mean_abs",
         progress_callback: Callable[[int], None] | None = None,
+        scaling: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> str:
         """Generate raster showing per-pixel feature importance.
 
@@ -456,6 +457,9 @@ class ModelExplainer:
             How to aggregate SHAP values ('mean_abs', 'mean', or 'max_abs')
         progress_callback : Callable[[int], None], optional
             Callback function for progress updates (receives percentage 0-100)
+        scaling : tuple of np.ndarray, optional
+            ``(max, min)`` per band of the training data. dzetsaka models are trained on
+            values scaled to [-1, 1], so the sampled pixels need the same scaling.
 
         Returns
         -------
@@ -508,6 +512,8 @@ class ModelExplainer:
 
             # Sample pixels from raster
             X_sample = self._sample_raster_pixels(raster_ds, sample_size, n_bands)
+            if scaling is not None:
+                X_sample = dataraster.scale(X_sample, M=scaling[0], m=scaling[1])
 
             if progress_callback:
                 progress_callback(20)
@@ -566,20 +572,20 @@ class ModelExplainer:
         n_cols = raster_ds.RasterXSize
         n_rows = raster_ds.RasterYSize
 
-        # Generate random sample locations
-        np.random.seed(42)  # For reproducibility
-        sample_rows = np.random.randint(0, n_rows, size=sample_size)
-        sample_cols = np.random.randint(0, n_cols, size=sample_size)
+        rng = np.random.RandomState(42)  # For reproducibility
+        nodata = raster_ds.GetRasterBand(1).GetNoDataValue()
 
-        # Read pixel values at sample locations
-        X_sample = np.zeros((sample_size, n_bands), dtype=np.float32)
-
+        # Draw extra locations: some may fall on pixels without data
+        rows = rng.randint(0, n_rows, size=sample_size * 4)
+        cols = rng.randint(0, n_cols, size=sample_size * 4)
+        X_sample = np.zeros((rows.size, n_bands), dtype=np.float32)
         for band_idx in range(n_bands):
-            band = raster_ds.GetRasterBand(band_idx + 1)  # GDAL bands are 1-indexed
-            band_data = band.ReadAsArray()
+            band_data = raster_ds.GetRasterBand(band_idx + 1).ReadAsArray()  # GDAL bands are 1-indexed
+            X_sample[:, band_idx] = band_data[rows, cols]
 
-            # Extract values at sample locations
-            X_sample[:, band_idx] = band_data[sample_rows, sample_cols]
+        X_sample = X_sample[dataraster.valid_pixels(X_sample, nodata)][:sample_size]
+        if X_sample.shape[0] == 0:
+            raise ValueError("No pixel with data was found in the raster")
 
         return X_sample
 

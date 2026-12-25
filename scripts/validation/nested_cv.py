@@ -51,15 +51,7 @@ except ImportError:
     OptunaOptimizer = None
 
 # Try to import dzetsaka modules
-try:
-    from ..domain.exceptions import DependencyError, ValidationError
-except ImportError:
-    # Fallback exceptions
-    class DependencyError(Exception):
-        """Dependency error fallback."""
-
-    class ValidationError(Exception):
-        """Validation error fallback."""
+from dzetsaka.domain.exceptions import DependencyError, ValidationError
 
 
 class NestedCrossValidator:
@@ -195,7 +187,7 @@ class NestedCrossValidator:
 
         # Import classifier factory
         try:
-            from ..factories.classifier_factory import ClassifierFactory
+            from dzetsaka.factories.classifier_factory import ClassifierFactory
 
             factory = ClassifierFactory()
         except ImportError as err:
@@ -301,7 +293,7 @@ class NestedCrossValidator:
             Best cross-validation score
 
         """
-        from ..factories.classifier_factory import ClassifierFactory
+        from dzetsaka.factories.classifier_factory import ClassifierFactory
 
         factory = ClassifierFactory()
 
@@ -321,7 +313,7 @@ class NestedCrossValidator:
             param_grid=param_grid,
             cv=inner_cv,
             scoring=scoring,
-            n_jobs=-1,  # Use all cores
+            n_jobs=1,  # worker processes would start new QGIS instances on Windows and macOS
         )
 
         grid_search.fit(X, y)
@@ -360,20 +352,13 @@ class NestedCrossValidator:
 
         """
         optimizer = OptunaOptimizer(
-            n_trials=self.n_trials,
-            n_splits=self.inner_cv,
-            random_state=self.random_state,
-        )
-
-        best_params, best_score = optimizer.optimize(
-            X=X,
-            y=y,
             classifier_code=classifier_code,
-            param_grid=param_grid,
-            scoring=scoring,
+            n_trials=self.n_trials,
+            random_seed=self.random_state,
         )
+        best_params = optimizer.optimize(X=X, y=y, cv=self.inner_cv, scoring=scoring)
 
-        return best_params, best_score
+        return best_params, optimizer.study.best_value
 
 
 def perform_nested_cv(

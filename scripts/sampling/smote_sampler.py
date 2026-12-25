@@ -44,7 +44,7 @@ except ImportError:
 
 # Try to import from dzetsaka modules
 try:
-    from ..domain.exceptions import DependencyError, ValidationError
+    from dzetsaka.domain.exceptions import DependencyError, ValidationError
 except ImportError:
     # Fallback exceptions if domain not available
     class DependencyError(Exception):
