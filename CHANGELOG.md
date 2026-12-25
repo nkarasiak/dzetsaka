@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Dashboard panel redone: labelled fields (image, training data, class field, algorithm, output) and everything else under a closed "More options" group
+- The panel says what is missing or wrong next to the field, and "Run" stays disabled until it can work; pop-ups when choosing an algorithm, option or recipe are gone
+- The class field is guessed from its name and values (it was often `fid`), and the classes found are listed
+- Progress and Cancel are in the panel; cancelling stops within seconds and leaves no partial map
+- A saved model can be chosen directly in the algorithm list
+- The dashboard opens by itself after the first installation only, not at each QGIS start
+- Accuracy is checked on whole held-out polygons by default. It is usually lower, and more honest, than with pixels taken from the training polygons
+- Data problems (no overlap, text class field, wrong number of bands...) are explained in plain words instead of opening a bug report
+- Unclassified pixels are always 0 and declared as nodata (-9999 cannot be stored in the output raster)
+
+### Fixed
+- Batch classification did not classify anything and reported success
+- Class weights had no effect with RF, XGBoost, CatBoost and others
+- SMOTE added synthetic samples to the pixels used to check the accuracy, which inflated it
+- Optuna always failed with SVM, XGBoost and MLP, and its best settings were not always used
+- With a separate validation layer, the final model was trained on part of the training data only
+- Holding out whole polygons together with a train/validation split, or with SMOTE, failed
+- Pixels without data were learned and classified; NaN values stopped the training
+- GeoPackages with several layers, filtered layers and scratch layers were not found
+- Class fields with more than 10 characters failed when the training data was split
+- SHAP importance was computed on unscaled values, and not at all without a validation split
+- F1 score was NaN when class numbers were not contiguous
+- The nested cross-validation tool did not run; it now writes the score of each fold to a CSV file
+- Processing tools stop a model with an error instead of returning nothing; the confidence raster is returned by "Classify"
+- Error windows were opened from background threads, which can crash QGIS
+- Built-in recipes were duplicated in the user settings
+
+### Performance
+- Images stored in one-line strips are classified in larger blocks
+- Opening the dashboard no longer imports every machine learning library
+
 ## [5.1.1] - 2026-10-01
 
 ### Fixed

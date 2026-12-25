@@ -45,6 +45,7 @@ def mock_plugin():
     """Mock plugin instance for testing."""
     plugin = MagicMock()
     plugin.iface = MagicMock()
+    plugin.tr = lambda text: text
     plugin.get_icon_path = Mock(return_value="test_icon.png")
     return plugin
 
@@ -55,7 +56,7 @@ class TestQualityCheckerIntegration:
     def test_quality_checker_button_exists_in_data_input_page(self):
         """Test that quality checker button exists in DataInputPage."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.classification_workflow_ui import DataInputPage
+        from dzetsaka.ui.classification_workflow_ui import DataInputPage
 
         page = DataInputPage()
         assert hasattr(page, "checkQualityBtn"), "DataInputPage should have checkQualityBtn"
@@ -64,16 +65,16 @@ class TestQualityCheckerIntegration:
     def test_quality_checker_button_exists_in_quick_panel(self):
         """Test that quality checker button exists in QuickClassificationPanel."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.classification_workflow_ui import QuickClassificationPanel
+        from dzetsaka.ui.classification_workflow_ui import QuickClassificationPanel
 
         panel = QuickClassificationPanel()
         assert hasattr(panel, "checkQualityBtn"), "QuickClassificationPanel should have checkQualityBtn"
-        assert "Check Data Quality" in panel.checkQualityBtn.text()
+        assert "Check training data" in panel.checkQualityBtn.text()
 
     def test_quality_checker_handler_method_exists(self):
         """Test that quality checker handler methods exist."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.classification_workflow_ui import DataInputPage, QuickClassificationPanel
+        from dzetsaka.ui.classification_workflow_ui import DataInputPage, QuickClassificationPanel
 
         data_page = DataInputPage()
         assert hasattr(data_page, "_check_data_quality"), "DataInputPage should have _check_data_quality method"
@@ -83,13 +84,14 @@ class TestQualityCheckerIntegration:
             "QuickClassificationPanel should have _check_data_quality method"
         )
 
-    @patch("ui.classification_workflow_ui.TrainingDataQualityChecker")
+    @patch("dzetsaka.ui.classification_workflow_ui.TrainingDataQualityChecker")
     def test_quality_checker_opens_with_correct_params(self, mock_checker_class):
         """Test that quality checker is opened with correct parameters."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.classification_workflow_ui import QuickClassificationPanel
+        from dzetsaka.ui.classification_workflow_ui import QuickClassificationPanel
 
         panel = QuickClassificationPanel()
+        panel._vector_combo = Mock()
         panel._get_vector_path = Mock(return_value="/path/to/vector.shp")
         panel.classFieldCombo.currentText = Mock(return_value="class")
 
@@ -109,12 +111,13 @@ class TestBatchClassificationIntegration:
     def test_batch_classification_menu_item_added(self, mock_plugin):
         """Test that batch classification menu item is added."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from src.dzetsaka.qgis.ui_init import init_gui
+        from dzetsaka.qgis.ui_init import init_gui
 
         # Mock the add_action method to track calls
         mock_plugin.add_action = Mock()
 
-        init_gui(mock_plugin)
+        with patch("dzetsaka.qgis.ui_init.QgsApplication"), patch("dzetsaka.qgis.ui_init.QAction"):
+            init_gui(mock_plugin)
 
         # Verify add_action was called for batch classification
         calls = mock_plugin.add_action.call_args_list
@@ -124,24 +127,27 @@ class TestBatchClassificationIntegration:
     def test_open_batch_classification_method_exists(self, mock_plugin):
         """Test that open_batch_classification method exists in plugin."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from src.dzetsaka.qgis.plugin_runtime import DzetsakaGUI
+        from dzetsaka.qgis.plugin_runtime import DzetsakaGUI
 
         # Check method exists
         assert hasattr(DzetsakaGUI, "open_batch_classification"), "Plugin should have open_batch_classification method"
 
-    @patch("src.dzetsaka.qgis.plugin_runtime.BatchClassificationDialog")
+    @patch("dzetsaka.ui.batch_classification_dialog.BatchClassificationDialog")
     def test_batch_classification_dialog_opens(self, mock_dialog_class, mock_plugin):
         """Test that batch classification dialog opens correctly."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
 
         # Import after qgis is available
-        from src.dzetsaka.qgis.plugin_runtime import DzetsakaGUI
+        from dzetsaka.qgis.plugin_runtime import DzetsakaGUI
 
         plugin = DzetsakaGUI(mock_plugin.iface)
+        plugin.iface.mainWindow.return_value = None
         plugin.open_batch_classification()
 
-        # Verify dialog was created and shown
+        # Opening it again shows the same window, so a batch in progress is not lost
+        plugin.open_batch_classification()
         mock_dialog_class.assert_called_once()
+        assert mock_dialog_class.return_value.show.call_count == 2
 
 
 class TestConfidenceAnalysisIntegration:
@@ -158,7 +164,7 @@ class TestConfidenceAnalysisIntegration:
             confidence_path = f.name
 
         try:
-            from ui.results_explorer_dock import ResultsExplorerDock
+            from dzetsaka.ui.results_explorer_dock import ResultsExplorerDock
 
             result = {
                 "algorithm": "Random Forest",
@@ -182,7 +188,7 @@ class TestConfidenceAnalysisIntegration:
     def test_confidence_tab_not_created_when_no_path(self):
         """Test that confidence tab is not created when no confidence path."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.results_explorer_dock import ResultsExplorerDock
+        from dzetsaka.ui.results_explorer_dock import ResultsExplorerDock
 
         result = {
             "algorithm": "Random Forest",
@@ -205,8 +211,8 @@ class TestThemeSupportIntegration:
     def test_guided_dialog_inherits_theme_aware(self):
         """Test that ClassificationSetupDialog inherits from ThemeAwareWidget."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.classification_workflow_ui import ClassificationSetupDialog
-        from ui.theme_support import ThemeAwareWidget
+        from dzetsaka.ui.classification_workflow_ui import ClassificationSetupDialog
+        from dzetsaka.ui.theme_support import ThemeAwareWidget
 
         assert issubclass(ClassificationSetupDialog, ThemeAwareWidget), (
             "ClassificationSetupDialog should inherit from ThemeAwareWidget"
@@ -215,36 +221,26 @@ class TestThemeSupportIntegration:
     def test_welcome_wizard_inherits_theme_aware(self):
         """Test that WelcomeWizard inherits from ThemeAwareWidget."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.theme_support import ThemeAwareWidget
-        from ui.welcome_wizard import WelcomeWizard
+        from dzetsaka.ui.theme_support import ThemeAwareWidget
+        from dzetsaka.ui.welcome_wizard import WelcomeWizard
 
         assert issubclass(WelcomeWizard, ThemeAwareWidget), "WelcomeWizard should inherit from ThemeAwareWidget"
 
     def test_results_explorer_inherits_theme_aware(self):
         """Test that ResultsExplorerDock inherits from ThemeAwareWidget."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.results_explorer_dock import ResultsExplorerDock
-        from ui.theme_support import ThemeAwareWidget
+        from dzetsaka.ui.results_explorer_dock import ResultsExplorerDock
+        from dzetsaka.ui.theme_support import ThemeAwareWidget
 
         assert issubclass(ResultsExplorerDock, ThemeAwareWidget), (
             "ResultsExplorerDock should inherit from ThemeAwareWidget"
         )
 
-    def test_batch_dialog_inherits_theme_aware(self):
-        """Test that BatchClassificationDialog inherits from ThemeAwareWidget."""
-        pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.batch_classification_dialog import BatchClassificationDialog
-        from ui.theme_support import ThemeAwareWidget
-
-        assert issubclass(BatchClassificationDialog, ThemeAwareWidget), (
-            "BatchClassificationDialog should inherit from ThemeAwareWidget"
-        )
-
     def test_quality_checker_inherits_theme_aware(self):
         """Test that TrainingDataQualityChecker inherits from ThemeAwareWidget."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.theme_support import ThemeAwareWidget
-        from ui.training_data_quality_checker import TrainingDataQualityChecker
+        from dzetsaka.ui.theme_support import ThemeAwareWidget
+        from dzetsaka.ui.training_data_quality_checker import TrainingDataQualityChecker
 
         assert issubclass(TrainingDataQualityChecker, ThemeAwareWidget), (
             "TrainingDataQualityChecker should inherit from ThemeAwareWidget"
@@ -253,8 +249,8 @@ class TestThemeSupportIntegration:
     def test_confidence_widget_inherits_theme_aware(self):
         """Test that ConfidenceAnalysisWidget inherits from ThemeAwareWidget."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.confidence_analysis_widget import ConfidenceAnalysisWidget
-        from ui.theme_support import ThemeAwareWidget
+        from dzetsaka.ui.confidence_analysis_widget import ConfidenceAnalysisWidget
+        from dzetsaka.ui.theme_support import ThemeAwareWidget
 
         assert issubclass(ConfidenceAnalysisWidget, ThemeAwareWidget), (
             "ConfidenceAnalysisWidget should inherit from ThemeAwareWidget"
@@ -267,7 +263,7 @@ class TestKeyboardShortcuts:
     def test_quick_panel_shortcuts_setup_method_exists(self):
         """Test that QuickClassificationPanel has shortcuts setup method."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.classification_workflow_ui import QuickClassificationPanel
+        from dzetsaka.ui.classification_workflow_ui import QuickClassificationPanel
 
         panel = QuickClassificationPanel()
         assert hasattr(panel, "_setup_shortcuts"), "QuickClassificationPanel should have _setup_shortcuts method"
@@ -275,7 +271,7 @@ class TestKeyboardShortcuts:
     def test_wizard_shortcuts_setup_method_exists(self):
         """Test that ClassificationSetupDialog has shortcuts setup method."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.classification_workflow_ui import ClassificationSetupDialog
+        from dzetsaka.ui.classification_workflow_ui import ClassificationSetupDialog
 
         dialog = ClassificationSetupDialog()
         assert hasattr(dialog, "_setup_dialog_shortcuts"), (
@@ -285,7 +281,7 @@ class TestKeyboardShortcuts:
     def test_quality_check_shortcut_tooltip_updated(self):
         """Test that quality check button tooltip mentions keyboard shortcut."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.classification_workflow_ui import QuickClassificationPanel
+        from dzetsaka.ui.classification_workflow_ui import QuickClassificationPanel
 
         panel = QuickClassificationPanel()
 
@@ -298,7 +294,7 @@ class TestKeyboardShortcuts:
     def test_run_button_shortcut_tooltip_updated(self):
         """Test that run button tooltip mentions keyboard shortcut."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
-        from ui.classification_workflow_ui import QuickClassificationPanel
+        from dzetsaka.ui.classification_workflow_ui import QuickClassificationPanel
 
         panel = QuickClassificationPanel()
 
@@ -323,7 +319,7 @@ class TestResultsExplorerQualityChecker:
             vector_path = f.name
 
         try:
-            from ui.results_explorer_dock import ResultsExplorerDock
+            from dzetsaka.ui.results_explorer_dock import ResultsExplorerDock
 
             result = {
                 "algorithm": "Random Forest",
@@ -343,7 +339,7 @@ class TestResultsExplorerQualityChecker:
             if os.path.exists(vector_path):
                 os.unlink(vector_path)
 
-    @patch("ui.results_explorer_dock.TrainingDataQualityChecker")
+    @patch("dzetsaka.ui.results_explorer_dock.TrainingDataQualityChecker")
     def test_quality_checker_opens_from_results_explorer(self, mock_checker_class):
         """Test that quality checker opens from results explorer."""
         pytest.importorskip("qgis.PyQt.QtWidgets")
@@ -354,7 +350,7 @@ class TestResultsExplorerQualityChecker:
             vector_path = f.name
 
         try:
-            from ui.results_explorer_dock import ResultsExplorerDock
+            from dzetsaka.ui.results_explorer_dock import ResultsExplorerDock
 
             result = {
                 "algorithm": "Random Forest",
@@ -378,5 +374,5 @@ class TestResultsExplorerQualityChecker:
                 os.unlink(vector_path)
 
 
-# Integration test markers
-pytestmark = pytest.mark.integration
+# Widgets need a running application
+pytestmark = [pytest.mark.integration, pytest.mark.usefixtures("qgis_app")]

@@ -21,8 +21,8 @@ about=
       - 11 classifiers: GMM, RF, SVM, KNN, XGBoost, CatBoost, ET, GBC, LR, NB, MLP
       - Optuna hyperparameter search
       - SHAP explanations and confidence maps
-      - Class imbalance handling (SMOTE, class weights, nested CV)
-      - Guided wizard and compact dashboard
+      - Class imbalance handling (SMOTE, class weights)
+      - One compact panel, batch classification, nested cross-validation
       - Reusable recipes and HTML reports
 
       For documentation and updates: https://github.com/nkarasiak/dzetsaka/

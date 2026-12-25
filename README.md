@@ -15,9 +15,9 @@ See [CHANGELOG.md](CHANGELOG.md) for release history.
 Two inputs are enough:
 
 - a **raster**
-- a **shapefile** holding your ROI (Region Of Interest)
+- a **vector layer** holding your ROI (Region Of Interest): shapefile, GeoPackage, scratch layer...
 
-The shapefile needs a column with class numbers (1, 3, 4...). Text labels will not work.
+The layer needs a field with class numbers above 0 (1, 3, 4...). Text labels will not work.
 
 Most algorithms need scikit-learn. GMM runs without it. You can [download samples](https://github.com/lennepkade/dzetsaka/archive/docs.zip) to try the plugin on real data.
 
@@ -99,7 +99,7 @@ Optuna-based search is available for larger parameter spaces. If you want to def
 
 ### Sparse class labels
 
-Classes do not have to be contiguous. If your labels are 0, 1, 3 with no 2, the scikit-learn algorithms handle it directly, and XGBoost and CatBoost get their labels encoded and decoded around training so you do not have to renumber anything.
+Classes do not have to be contiguous. If your labels are 1, 2, 4 with no 3, the scikit-learn algorithms handle it directly, and XGBoost and CatBoost get their labels encoded and decoded around training so you do not have to renumber anything.
 
 ## QGIS UI and core runtime
 

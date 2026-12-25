@@ -365,6 +365,7 @@ class TestModelExplainerRasterProcessing:
         mock_band_data = np.random.rand(100, 100).astype(np.float32)
         mock_band.ReadAsArray.return_value = mock_band_data
 
+        mock_band.GetNoDataValue.return_value = None
         mock_ds.GetRasterBand.return_value = mock_band
 
         # Create model and explainer

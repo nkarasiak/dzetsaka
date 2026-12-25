@@ -124,7 +124,7 @@ The codebase follows a **hybrid architecture**:
 
 #### Guided Workflow Widget (`ui/classification_workflow_ui.py`)
 - **ClassificationSetupDialog**: Full wizard for new users
-- **QuickClassificationPanel**: Simplified panel for dashboard
+- **QuickClassificationPanel**: The dashboard panel. Common inputs are always visible, the rest is under "More options"; problems are written in the panel, not shown in pop-ups
 - **ClassificationDashboardDock**: Main dockable panel that opens on plugin load
 - Contains recipe management, parameter selection, and classification execution
 

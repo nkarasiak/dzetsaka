@@ -30,7 +30,6 @@ def test_signal_disconnection_in_unload():
     plugin.dashboard_dock.classificationRequested.disconnect = Mock()
     plugin.dashboard_dock.closingRequested = Mock()
     plugin.dashboard_dock.closingRequested.disconnect = Mock()
-    plugin.dashboard_dock.close = Mock()
 
     plugin.dashboard_toolbar_action = Mock()
     plugin.dashboard_toolbar_action.triggered = Mock()
@@ -41,6 +40,8 @@ def test_signal_disconnection_in_unload():
     plugin.iface = Mock()
     plugin.tr = Mock(return_value="&dzetsaka")
 
+    dock = plugin.dashboard_dock  # unloading drops the reference
+
     # Mock QgsApplication
     with patch("dzetsaka.qgis.unload_utils.QgsApplication") as mock_qgs_app:
         mock_registry = Mock()
@@ -50,12 +51,14 @@ def test_signal_disconnection_in_unload():
         unload_plugin(plugin)
 
         # Verify signals were disconnected
-        plugin.dashboard_dock.classificationRequested.disconnect.assert_called_once()
-        plugin.dashboard_dock.closingRequested.disconnect.assert_called_once()
+        dock.classificationRequested.disconnect.assert_called_once()
+        dock.closingRequested.disconnect.assert_called_once()
         plugin.dashboard_toolbar_action.triggered.disconnect.assert_called_once()
 
-        # Verify widgets were closed
-        plugin.dashboard_dock.close.assert_called_once()
+        # Verify the dock was removed
+        plugin.iface.removeDockWidget.assert_called_once_with(dock)
+        dock.deleteLater.assert_called_once()
+        assert plugin.dashboard_dock is None
 
         # Verify cleanup
         assert plugin.pluginIsActive is False
@@ -76,7 +79,6 @@ def test_signal_disconnection_handles_exceptions():
     plugin.dashboard_dock.classificationRequested.disconnect = Mock(side_effect=TypeError("Signal not connected"))
     plugin.dashboard_dock.closingRequested = Mock()
     plugin.dashboard_dock.closingRequested.disconnect = Mock(side_effect=RuntimeError("Signal already disconnected"))
-    plugin.dashboard_dock.close = Mock()
 
     plugin.dashboard_toolbar_action = None  # Test None action
 
@@ -85,12 +87,13 @@ def test_signal_disconnection_handles_exceptions():
     plugin.iface = Mock()
     plugin.tr = Mock(return_value="&dzetsaka")
 
+    dock = plugin.dashboard_dock
     with patch("dzetsaka.qgis.unload_utils.QgsApplication"):
         # Should not raise exception
         unload_plugin(plugin)
 
-        # Verify close was still called despite disconnect errors
-        plugin.dashboard_dock.close.assert_called_once()
+        # Verify the dock was still removed despite disconnect errors
+        plugin.iface.removeDockWidget.assert_called_once_with(dock)
 
 
 @pytest.mark.unit
@@ -176,13 +179,14 @@ def test_async_dependency_installer_uses_callback():
         callback_called["value"] = True
 
     # Mock the task creation and submission
-    with patch("dzetsaka.qgis.dependency_installer.DependencyInstallTask"), patch(
+    with patch("dzetsaka.qgis.dependency_install_task.DependencyInstallTask") as task_class, patch(
         "dzetsaka.qgis.dependency_installer.QgsApplication",
-    ):
+    ), patch("dzetsaka.ui.install_progress_dialog.InstallProgressDialog"):
         try_install_dependencies_async(plugin, ["test-package"], on_complete)
 
-        # Verify logger was called (task was created)
-        assert plugin.log.info.called, "Logger should be called during setup"
+        task_class.assert_called_once()
+        assert callable(task_class.call_args.kwargs["on_finished"])
+        assert callback_called["value"] is False, "The callback must wait for the end of the installation"
 
 
 @pytest.mark.unit
