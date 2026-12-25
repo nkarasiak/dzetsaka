@@ -88,7 +88,6 @@ except ImportError:
 
 
 # Multiprocessing support for cross-validation
-import multiprocessing as mp
 
 
 def _predict_worker(tau: float, model: "GMMR", xT: np.ndarray, yT: np.ndarray) -> np.ndarray:
@@ -627,8 +626,8 @@ class GMMR(BaseEstimator, ClassifierMixin):
         v : int, default=5
             Number of cross-validation folds
         n_jobs : int, default=-1
-            Number of parallel jobs. -1 means using all processors.
-            Only used if multiprocessing is available.
+            Ignored, kept for compatibility. Worker processes would start new
+            QGIS instances on Windows and macOS.
 
         Returns
         -------
@@ -691,7 +690,7 @@ class GMMR(BaseEstimator, ClassifierMixin):
         v: int,
         n_jobs: int,
     ) -> Tuple[float, np.ndarray]:
-        """Legacy cross-validation with multiprocessing."""
+        """Cross-validation without scikit-learn."""
         num_tau = tau.size
 
         # Create stratified folds manually
@@ -728,37 +727,10 @@ class GMMR(BaseEstimator, ClassifierMixin):
             fold_model.learn(x[train_idx], y[train_idx])
             model_cv.append(fold_model)
 
-        # Evaluate with multiprocessing
-        if n_jobs != 1:
-            try:
-                pool = mp.Pool(processes=None if n_jobs == -1 else n_jobs)
-                processes = []
-
-                for i in range(v):
-                    test_idx = np.array(fold_indices[i])
-                    processes.append(
-                        pool.apply_async(_predict_worker, args=(tau, model_cv[i], x[test_idx], y[test_idx])),
-                    )
-
-                pool.close()
-                pool.join()
-
-                for p in processes:
-                    err += p.get()
-
-                err /= v
-            except Exception:
-                # Fallback to sequential if multiprocessing fails
-                for i in range(v):
-                    test_idx = np.array(fold_indices[i])
-                    err += _predict_worker(tau, model_cv[i], x[test_idx], y[test_idx])
-                err /= v
-        else:
-            # Sequential evaluation
-            for i in range(v):
-                test_idx = np.array(fold_indices[i])
-                err += _predict_worker(tau, model_cv[i], x[test_idx], y[test_idx])
-            err /= v
+        for i in range(v):
+            test_idx = np.array(fold_indices[i])
+            err += _predict_worker(tau, model_cv[i], x[test_idx], y[test_idx])
+        err /= v
 
         return tau[err.argmax()], err
 

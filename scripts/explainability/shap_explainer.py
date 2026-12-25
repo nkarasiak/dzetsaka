@@ -45,6 +45,7 @@ import contextlib
 import os
 import pickle  # nosec B403
 import sys
+import threading
 from typing import Any, Callable
 
 import numpy as np
@@ -68,11 +69,21 @@ except ImportError:
 
 @contextlib.contextmanager
 def _safe_tqdm_environment():
-    """Context manager to ensure tqdm has valid file handles in QGIS.
+    """Context manager to let tqdm, the progress bar used by SHAP, work in QGIS.
 
     In QGIS, sys.stderr and sys.stdout can be None, causing tqdm to crash.
     This context manager temporarily provides valid file handles.
+
+    tqdm also creates a lock shared between processes. On macOS, Python then starts a helper
+    process from sys.executable, which is QGIS itself: a new QGIS window opens (issue #56).
+    A lock between threads is enough here.
     """
+    with contextlib.suppress(ImportError):
+        from tqdm import tqdm
+
+        if not hasattr(tqdm, "_lock"):
+            tqdm.set_lock(threading.RLock())
+
     original_stderr = sys.stderr
     original_stdout = sys.stdout
 

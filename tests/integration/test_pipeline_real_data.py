@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import csv
 import json
+import os
 import pickle
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -367,3 +370,49 @@ def test_band_importance_of_any_saved_model(tmp_path, classifier):
     )
     result, _ = read(tmp_path / "out.tif")
     assert result.shape[0] == 3 and result.max() > 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows needs no helper process for locks")
+@pytest.mark.parametrize("action", ["shap", "gmm_cross_validation", "learning_curves"])
+def test_no_process_is_started(tmp_path, action):
+    """On macOS a new process is a new QGIS window (issue #56). Same start method here, with a fake QGIS."""
+    pytest.importorskip({"shap": "shap", "learning_curves": "matplotlib"}.get(action, "numpy"))
+    qgis = tmp_path / "QGIS"
+    qgis.write_text(f'#!/bin/sh\necho "$@" >> "{tmp_path}/started"\nexec "{sys.executable}" "$@"\n')
+    qgis.chmod(0o755)
+    setup = """
+import multiprocessing, multiprocessing.spawn, sys
+import numpy as np
+sys.executable = sys.argv[1]
+multiprocessing.set_start_method("spawn")
+multiprocessing.spawn.set_executable(sys.argv[1])
+rng = np.random.default_rng(0)
+y = np.repeat([1, 2, 3], 20)
+x = y[:, None] * 10 + rng.normal(size=(60, 3))
+"""
+    code = {
+        "shap": """
+from sklearn.neighbors import KNeighborsClassifier
+from dzetsaka.scripts.explainability.shap_explainer import ModelExplainer
+model = KNeighborsClassifier().fit(x, y)
+ModelExplainer(model=model, feature_names=["a", "b", "c"], background_data=x).get_feature_importance(x[:5])
+""",
+        "gmm_cross_validation": """
+from dzetsaka.scripts.gmm_ridge import GMMR
+GMMR()._cross_validation_legacy(x, y, np.array([0.1, 1.0]), v=3, n_jobs=-1)
+""",
+        "learning_curves": """
+from sklearn.neighbors import KNeighborsClassifier
+from dzetsaka.scripts.validation.metrics import ValidationMetrics
+ValidationMetrics.plot_learning_curves(KNeighborsClassifier(2), x, y, sys.argv[2], cv=3)
+""",
+    }[action]
+    environment = {**os.environ, "MPLBACKEND": "Agg", "PYTHONPATH": os.pathsep.join(filter(None, sys.path))}
+    subprocess.run(
+        [sys.executable, "-c", setup + code, str(qgis), str(tmp_path / "curves.png")],
+        env=environment,
+        cwd=tmp_path,
+        check=True,
+        timeout=100,
+    )
+    assert not (tmp_path / "started").exists(), (tmp_path / "started").read_text()
