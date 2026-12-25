@@ -449,7 +449,8 @@ class ModelExplainer:
         output_path : str
             Path for output importance raster (.tif)
         background_data : np.ndarray, optional
-            Background dataset for KernelExplainer (only for non-tree models)
+            Background dataset for KernelExplainer (only for non-tree models).
+            Taken from the sampled pixels by default.
         sample_size : int, default=1000
             Number of pixels to sample for SHAP computation
             Larger values are more accurate but slower
@@ -514,6 +515,9 @@ class ModelExplainer:
             X_sample = self._sample_raster_pixels(raster_ds, sample_size, n_bands)
             if scaling is not None:
                 X_sample = dataraster.scale(X_sample, M=scaling[0], m=scaling[1])
+
+            if background_data is None and self.background_data is None:
+                background_data = X_sample
 
             if progress_callback:
                 progress_callback(20)
