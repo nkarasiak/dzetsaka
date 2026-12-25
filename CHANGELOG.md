@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Screens that could no longer be opened: setup wizard, welcome wizard, recipe gallery, algorithm comparison, results explorer
 
 ### Fixed
+- macOS: computing band importance (SHAP) with algorithms that are not tree-based opened new QGIS windows (#56). GMM cross-validation and learning curves no longer start processes either
 - Commas in class names shifted the columns of the CSV files of the report
 - Batch classification did not classify anything and reported success
 - Class weights had no effect with RF, XGBoost, CatBoost and others

@@ -308,7 +308,7 @@ class ValidationMetrics:
             y,
             cv=cv,
             train_sizes=train_sizes,
-            n_jobs=-1,
+            n_jobs=1,  # worker processes would start new QGIS instances on Windows and macOS
             shuffle=True,
         )
 
