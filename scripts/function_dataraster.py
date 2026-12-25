@@ -9,7 +9,11 @@ try:
 except ImportError:
     import gdal
 
-from dzetsaka.infrastructure.geo.vector_split import open_vector_layer
+from dzetsaka.infrastructure.geo.vector_split import (
+    open_vector_layer,
+    read_text_classes,  # noqa: F401 - used by the pipeline
+    write_class_numbers,  # noqa: F401 - used by the pipeline
+)
 
 
 class NoTrainingPixelsError(ValueError):

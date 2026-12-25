@@ -58,6 +58,71 @@ def open_vector_layer(source: str):
     return dataset, layer
 
 
+def number_text_classes(names) -> dict[str, int]:
+    """Give a number to each class name, from 1, in alphabetical order.
+
+    Returns an empty dict when every name is a class number written as text ("1", "2"...):
+    those are used as they are.
+    """
+    names = {str(name).strip() for name in names} - {""}
+
+    def is_class_number(name):
+        try:
+            return float(name).is_integer() and 0 <= float(name) <= 65535
+        except (ValueError, OverflowError):
+            return False
+
+    if all(is_class_number(name) for name in names):
+        return {}
+    return {name: number for number, name in enumerate(sorted(names, key=lambda n: (n.casefold(), n)), start=1)}
+
+
+def read_text_classes(sources: list[str], class_field: str) -> dict[str, int]:
+    """Return the number of each class name of a text field, or an empty dict if it holds numbers.
+
+    Several sources (training and validation data) share one numbering.
+    """
+    names: set[str] = set()
+    is_text = []
+    for source in sources:
+        dataset, layer = open_vector_layer(source)
+        index = layer.GetLayerDefn().GetFieldIndex(class_field)
+        if index < 0:
+            raise RuntimeError(f"Field '{class_field}' not found in {source}")
+        text = layer.GetLayerDefn().GetFieldDefn(index).GetTypeName() == "String"
+        if text:
+            names.update(feature.GetField(index) or "" for feature in layer)
+        is_text.append(text)
+        del layer, dataset
+
+    numbers = number_text_classes(names)
+    if numbers and not all(is_text):
+        raise RuntimeError(f"The '{class_field}' field holds names in one layer and numbers in the other.")
+    return numbers
+
+
+def write_class_numbers(source: str, class_field: str, class_numbers: dict[str, int], output: str) -> None:
+    """Copy the features that have a class to a GeoPackage, with the class number in ``class_number``."""
+    dataset, layer = open_vector_layer(source)
+    index = layer.GetLayerDefn().GetFieldIndex(class_field)
+    out_dataset = _get_ogr().GetDriverByName("GPKG").CreateDataSource(output)
+    out_layer = out_dataset.CreateLayer("classes", layer.GetSpatialRef(), layer.GetGeomType())
+    out_layer.CreateField(ogr.FieldDefn("class_number", ogr.OFTInteger))
+    out_layer.StartTransaction()
+    for feature in layer:
+        number = class_numbers.get((feature.GetField(index) or "").strip())
+        geometry = feature.GetGeometryRef()
+        if number is None or geometry is None:
+            continue
+        copy = ogr.Feature(out_layer.GetLayerDefn())
+        copy.SetGeometry(geometry)
+        copy.SetField("class_number", number)
+        out_layer.CreateFeature(copy)
+        copy = None
+    out_layer.CommitTransaction()
+    del out_layer, out_dataset, layer, dataset
+
+
 def _driver_for_path(path: str) -> str:
     """Return the OGR driver name appropriate for the given file extension."""
     ext = os.path.splitext(path)[1].lower()

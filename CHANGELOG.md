@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Class names: the class field can hold text (forest, water...). The names are shown in the map legend, the class list and the report, and are saved with the model
+
 ### Changed
 - Dashboard panel redone: labelled fields (image, training data, class field, algorithm, output) and everything else under a closed "More options" group
 - The panel says what is missing or wrong next to the field, and "Run" stays disabled until it can work; pop-ups when choosing an algorithm, option or recipe are gone
@@ -15,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A saved model can be chosen directly in the algorithm list
 - The dashboard opens by itself after the first installation only, not at each QGIS start
 - Accuracy is checked on whole held-out polygons by default. It is usually lower, and more honest, than with pixels taken from the training polygons
-- Data problems (no overlap, text class field, wrong number of bands...) are explained in plain words instead of opening a bug report
+- Data problems (no overlap, wrong number of bands...) are explained in plain words instead of opening a bug report
 - Unclassified pixels are always 0 and declared as nodata (-9999 cannot be stored in the output raster)
 - Accuracy report readable with many classes: scrolling confusion matrix, list of the most frequent confusions, charts without numbers above 20 classes
 - A class with a single polygon no longer opens a pop-up, nor makes the accuracy of all classes be checked on pixels. It is marked in the panel, and "not checked" in the report
@@ -24,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Screens that could no longer be opened: setup wizard, welcome wizard, recipe gallery, algorithm comparison, results explorer
 
 ### Fixed
+- Commas in class names shifted the columns of the CSV files of the report
 - Batch classification did not classify anything and reported success
 - Class weights had no effect with RF, XGBoost, CatBoost and others
 - SMOTE added synthetic samples to the pixels used to check the accuracy, which inflated it
@@ -33,6 +37,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Pixels without data were learned and classified; NaN values stopped the training
 - GeoPackages with several layers, filtered layers and scratch layers were not found
 - Class fields with more than 10 characters failed when the training data was split
+- The explain model tool failed with GMM, SVM, KNN, LR, NB and MLP
 - SHAP importance was computed on unscaled values, and not at all without a validation split
 - F1 score was NaN when class numbers were not contiguous
 - The nested cross-validation tool did not run; it now writes the score of each fold to a CSV file

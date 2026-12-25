@@ -79,11 +79,13 @@ except Exception:
 
 import base64
 import contextlib
+import csv
 import html
 import json
 import math
 import os
 import pickle  # nosec B403
+import shutil
 import tempfile
 import warnings
 import webbrowser
@@ -634,24 +636,29 @@ def _build_label_name_map(
     class_field: str,
     label_column: str,
     manual_map: Dict[str, str],
+    class_numbers: Dict[str, int],
 ) -> Dict[str, str]:
-    """Build class value -> display name map from manual map and optional vector label column."""
-    result = dict(manual_map)
+    """Build class value -> display name map from manual map and optional vector label column.
+
+    ``class_numbers`` gives the number of each class when the class field holds names.
+    """
+    result = {str(class_numbers.get(key, key)): name for key, name in manual_map.items()}
+    names = {str(number): name for name, number in class_numbers.items()}
     if not vector_path or not label_column:
-        return result
+        return {**names, **result}
     try:
         _ds, lyr = dataraster.open_vector_layer(vector_path)
     except RuntimeError:
-        return result
+        return {**names, **result}
     for feat in lyr:
         cls_val = feat.GetField(class_field)
         lbl_val = feat.GetField(label_column)
         if cls_val in (None, "") or lbl_val in (None, ""):
             continue
-        key = _value_key(cls_val)
+        key = _value_key(class_numbers.get(str(cls_val).strip(), cls_val))
         if key not in result:
             result[key] = str(lbl_val)
-    return result
+    return {**names, **result}
 
 
 def _compute_metrics_from_cm(cm: np.ndarray) -> Dict[str, Any]:
@@ -842,20 +849,19 @@ def _write_report_bundle(
     np.savetxt(numeric_csv, cm.astype(int), delimiter=",", fmt="%d")
 
     labeled_csv = os.path.join(report_dir, "confusion_matrix_labeled.csv")
-    with open(labeled_csv, "w", encoding="utf-8") as handle:
-        handle.write("true/pred," + ",".join(class_names) + "\n")
+    with open(labeled_csv, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(["true/pred", *class_names])
         for i, row in enumerate(cm.astype(int)):
-            handle.write(class_names[i] + "," + ",".join(str(v) for v in row) + "\n")
+            writer.writerow([class_names[i], *row])
 
     per_class_csv = os.path.join(report_dir, "per_class_metrics.csv")
-    with open(per_class_csv, "w", encoding="utf-8") as handle:
-        handle.write("class_value,class_name,precision,recall,f1,support\n")
+    with open(per_class_csv, "w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(["class_value", "class_name", "precision", "recall", "f1", "support"])
         for i, cls_val in enumerate(class_values):
-            handle.write(
-                f"{cls_val},{class_names[i]},{summary_metrics['precision_per_class'][i]:.6f},"
-                f"{summary_metrics['recall_per_class'][i]:.6f},{summary_metrics['f1_per_class'][i]:.6f},"
-                f"{summary_metrics['support_per_class'][i]}\n",
-            )
+            scores = [f"{summary_metrics[key][i]:.6f}" for key in ("precision_per_class", "recall_per_class", "f1_per_class")]
+            writer.writerow([cls_val, class_names[i], *scores, summary_metrics["support_per_class"][i]])
 
     metrics_json = os.path.join(report_dir, "metrics.json")
     with open(metrics_json, "w", encoding="utf-8") as handle:
@@ -946,6 +952,9 @@ def _write_report_bundle(
     try:
         import matplotlib.pyplot as plt
 
+        # Short enough for the axes, and without "$", which starts a formula
+        axis_names = [(f"{n[:23]}…" if len(n) > 24 else n).replace("$", r"\$") for n in map(str, class_names)]
+
         def _apply_text_contrast(ax, values, threshold, light="#f8fafc", dark="#111827"):
             arr = np.asarray(values, dtype=float)
             n_cols = arr.shape[1] if arr.ndim == 2 else 0
@@ -964,7 +973,7 @@ def _write_report_bundle(
             try:
                 import pandas as pd
 
-                cm_df = pd.DataFrame(cm_int, index=class_names, columns=class_names)
+                cm_df = pd.DataFrame(cm_int, index=axis_names, columns=axis_names)
                 # Real confusion matrix counts (no normalization), as requested.
                 sns.heatmap(cm_df, annot=not many_classes, fmt="g", ax=ax)
             except Exception:
@@ -985,8 +994,9 @@ def _write_report_bundle(
         ticks = [index + offset for index in range(0, len(class_names), step)]
         ax.set_xticks(ticks)
         ax.set_yticks(ticks)
-        ax.set_xticklabels(class_names[::step], rotation=90 if many_classes else 0, ha="center")
-        ax.set_yticklabels(class_names[::step], rotation=0)
+        crowded = many_classes or sum(map(len, axis_names)) > 60
+        ax.set_xticklabels(axis_names[::step], rotation=90 if crowded else 0, ha="center")
+        ax.set_yticklabels(axis_names[::step], rotation=0)
         fig.tight_layout()
         fig.savefig(heatmap_png, dpi=150)
         plt.close(fig)
@@ -1001,7 +1011,7 @@ def _write_report_bundle(
                     y_true,
                     y_pred,
                     labels=class_values,
-                    target_names=[str(n) for n in class_names],
+                    target_names=[str(n).replace("$", r"\$") for n in class_names],
                     output_dict=True,
                     zero_division=0,
                 )
@@ -1143,8 +1153,6 @@ def _write_report_bundle(
             legend_rows.append(
                 "<tr>"
                 f"<td><span class='legend-dot' style='background:{color};'></span>{html.escape(str(names[i]))}</td>"
-                f"<td>{count}</td>"
-                f"<td>{pct * 100.0:.1f}%</td>"
                 "</tr>",
             )
             start_angle = end_angle
@@ -1152,7 +1160,7 @@ def _write_report_bundle(
         return (
             "<div class='pie-wrap'>"
             f"<svg class='pie-svg' viewBox='0 0 240 240' role='img' aria-label='Class distribution pie chart'>{''.join(wedges)}</svg>"
-            "<table class='pie-legend'><thead><tr><th>Class</th><th>Samples</th><th>Percentage</th></tr></thead>"
+            "<table class='pie-legend'>"
             f"<tbody>{''.join(legend_rows)}</tbody></table>"
             "</div>"
         )
@@ -1669,7 +1677,8 @@ def _write_report_bundle(
             handle.write("<p>See the per-class metrics below for the samples of each class.</p>")
         else:
             handle.write(_class_distribution_html_table(class_values, class_names, support_per_class))
-            handle.write(_class_distribution_pie_svg(class_values, class_names, support_per_class))
+            if len(class_names) <= 10:  # one colour each
+                handle.write(_class_distribution_pie_svg(class_values, class_names, support_per_class))
         handle.write("</div>")
         handle.write("</div>")
 
@@ -1748,6 +1757,9 @@ def _extract_shap_settings(extra_param: Optional[Dict[str, Any]]) -> Tuple[bool,
 
 class LearnModel:
     """Machine learning model training class for dzetsaka classification."""
+
+    # Number of each class name, when the class field holds text
+    class_numbers: Dict[str, int] = {}  # noqa: RUF012 - replaced, never changed
 
     def __init__(
         self,
@@ -1859,6 +1871,7 @@ class LearnModel:
         # Initialize and validate parameters
         self._validate_inputs(raster_path, vector_path, classifier, feedback)
         extra_param = extra_param or {}
+        self.class_numbers = {}
 
         # Setup progress tracking
         total = 100 / 10
@@ -2330,12 +2343,12 @@ class LearnModel:
             unique_classes, class_counts = np.unique(y, return_counts=True)
             if len(unique_classes) < 2:
                 raise InputDataError(
-                    f"Only one class ({unique_classes[0]:g}) has training pixels. At least two are needed. "
+                    f"Only one class ({self._class_label(unique_classes[0])}) has training pixels. At least two are needed. "
                     f"Check the '{class_field}' field and that every class has polygons over the image."
                 )
             min_samples = np.min(class_counts)
             if min_samples < 2:
-                rare = ", ".join(f"{c:g}" for c in unique_classes[class_counts < 2])
+                rare = ", ".join(self._class_label(c) for c in unique_classes[class_counts < 2])
                 raise InputDataError(f"Class {rare} has only one training pixel. Add more samples for it.")
             max_samples = np.max(class_counts)
             sample_count = int(x.shape[0])
@@ -2669,12 +2682,15 @@ class LearnModel:
 
             if matrix_path is not None:
                 _ensure_parent_dir(matrix_path)
+                shown = set(np.ravel(yp).astype(int)) | set(np.ravel(yt).astype(int))
+                legend = [f"{number}={name}" for name, number in self.class_numbers.items() if number in shown]
                 np.savetxt(
                     matrix_path,
                     conf.confusion_matrix,
                     delimiter=",",
-                    header="Columns=prediction,Lines=reference.",
+                    header="\n".join(["Columns=prediction,Lines=reference.", *legend]),
                     fmt="%d",
+                    encoding="utf-8",
                 )
 
             if optimization_method == "grid_search" and selected_hyperparameters:
@@ -2714,7 +2730,9 @@ class LearnModel:
                 cm_report = _confusion_matrix_from_labels(yt_report, yp_report, labels_order)
                 manual_map = _parse_label_map_text(str(extra_param.get("REPORT_LABEL_MAP", "")))
                 label_column = str(extra_param.get("REPORT_LABEL_COLUMN", "")).strip()
-                label_name_map = _build_label_name_map(vector_path, class_field, label_column, manual_map)
+                label_name_map = _build_label_name_map(
+                    vector_path, class_field, label_column, manual_map, self.class_numbers
+                )
                 class_names = [label_name_map.get(_value_key(v), str(v)) for v in labels_order]
                 metrics = _compute_metrics_from_cm(cm_report)
                 metrics["overall_accuracy_conf"] = conf.OA
@@ -2775,7 +2793,11 @@ class LearnModel:
             _ensure_parent_dir(model_path)
             with open(model_path, "wb") as output:
                 # `classifier` holds the estimator by now; prediction needs the short code (GMM, SVM...).
-                pickle.dump([model, M, m, classifier_code_input], output)
+                saved = [model, M, m, classifier_code_input]
+                if self.class_numbers:  # added only when needed: older versions refuse a fifth item
+                    known = {int(number) for number in np.ravel(model.classes_)}
+                    saved.append({number: name for name, number in self.class_numbers.items() if number in known})
+                pickle.dump(saved, output)
 
         _report(report, int(10 * total))
         if feedback == "gui":
@@ -2966,7 +2988,7 @@ class LearnModel:
         _report(report, "Class distribution:")
         for cls, count in zip(unique, counts):
             pct = (count / len(Y)) * 100
-            _report(report, f"  Class {int(cls)}: {int(count)} samples ({pct:.1f}%)")
+            _report(report, f"  Class {self._class_label(cls)}: {int(count)} samples ({pct:.1f}%)")
         _report(report, f"  Imbalance ratio: {ratio:.2f}")
 
         # Recommend strategy if not already configured
@@ -3064,13 +3086,15 @@ class LearnModel:
 
         strategy = extra_param.get("CLASS_WEIGHT_STRATEGY", "balanced")
         custom_weights = extra_param.get("CUSTOM_CLASS_WEIGHTS")
+        if custom_weights:
+            custom_weights = {self.class_numbers.get(key, key): weight for key, weight in custom_weights.items()}
 
         try:
             weights = compute_class_weights(Y, strategy=strategy, custom_weights=custom_weights)
 
             _report(self.report, "Class weights computed:")
             for cls, weight in sorted(weights.items()):
-                _report(self.report, f"  Class {cls}: {weight:.4f}")
+                _report(self.report, f"  Class {self._class_label(cls)}: {weight:.4f}")
 
             return weights
 
@@ -3163,7 +3187,11 @@ class LearnModel:
 
             # Standard rasterization approach
             if need_xy:
-                roi = rasterize(raster_path, vector_path, class_field)
+                sources = [vector_path, vector_test_path] if vector_test_path else [vector_path]
+                self.class_numbers = dataraster.read_text_classes(sources, class_field)
+                for name, number in self.class_numbers.items():
+                    _report(self.report, f"Class {number}: {name}")
+                roi = rasterize(raster_path, vector_path, class_field, self.class_numbers)
 
                 # Check CV mode for polygon-based cross-validation
                 cv_mode = extra_param.get("CV_MODE", "RANDOM_SPLIT") if extra_param else "RANDOM_SPLIT"
@@ -3187,12 +3215,16 @@ class LearnModel:
 
                 # Handle test vector if specified
                 if vector_test_path:
-                    roi_test = rasterize(raster_path, vector_test_path, class_field)
+                    roi_test = rasterize(raster_path, vector_test_path, class_field, self.class_numbers)
                     Xt, yt = dataraster.get_samples_from_roi(raster_path, roi_test)
                     # Store test data for later use
                     self._test_data = (Xt, yt)
 
         return X, Y, coords, distance_matrix, stand_ids, polygon_groups, vector_test_path
+
+    def _class_label(self, value) -> str:
+        """Return the name of a class, or its number when it has no name."""
+        return next((name for name, number in self.class_numbers.items() if number == int(value)), f"{int(value)}")
 
     def _setup_save_directory(self, save_dir: str) -> None:
         """Create save directory and subdirectories."""
@@ -3250,10 +3282,6 @@ class LearnModel:
 
         try:
             # Rasterize the FID (Feature ID) field to get polygon IDs
-            import os
-            import shutil
-            import tempfile
-
             from osgeo import ogr
 
             _report(report, "Extracting polygon IDs for spatial cross-validation...")
@@ -3327,7 +3355,7 @@ class LearnModel:
         if not insufficient:
             return
 
-        cls_msgs = ", ".join(f"{cls} ({count})" for cls, count in insufficient)
+        cls_msgs = ", ".join(f"{self._class_label(cls)} ({count})" for cls, count in insufficient)
         raise PolygonCoverageInsufficientError(
             "Polygon-based cross-validation requires each class to span "
             f"at least {min_polygons} polygons. Classes with too few polygons: {cls_msgs}.",
@@ -3374,15 +3402,21 @@ class LearnModel:
         if isinstance(error, dataraster.NoTrainingPixelsError):
             return (
                 "No training pixels were found.\n"
-                f"- The '{class_field}' field must hold class numbers above 0 (1, 2, 3...), not text.\n"
+                f"- The '{class_field}' field must hold class names, or class numbers above 0 (1, 2, 3...).\n"
                 "- The training polygons must overlap the image.\n"
                 "- Pixels without data (nodata) are ignored."
             )
         return f"Could not read the training samples: {error}"
 
 
+CLASS_NAMES_KEY = "DZETSAKA_CLASSES"  # metadata item of the output raster: JSON {class number: name}
+
+
 class ClassifyImage:
     """Classify a raster image from a trained model and optional mask."""
+
+    # {class number: name}, when the model was trained with names
+    class_names: Dict[int, str] = {}  # noqa: RUF012 - replaced, never changed
 
     def initPredict(
         self,
@@ -3455,10 +3489,11 @@ class ClassifyImage:
                 model_data = pickle.load(model_file)  # nosec B301
 
             # Validate model data structure
-            if not isinstance(model_data, (list, tuple)) or len(model_data) != 4:
-                raise ValueError("Invalid model file format. Expected 4 components.")
+            if not isinstance(model_data, (list, tuple)) or len(model_data) not in (4, 5):
+                raise ValueError("Invalid model file format. Expected 4 or 5 components.")
 
-            tree, M, m, classifier = model_data
+            tree, M, m, classifier = model_data[:4]
+            self.class_names = model_data[4] if len(model_data) == 5 else {}  # {class number: name}
 
             # Basic validation of components
             if tree is None:
@@ -3624,6 +3659,11 @@ class ClassifyImage:
         dst_ds.SetGeoTransform(GeoTransform)
         dst_ds.SetProjection(Projection)
         out = dst_ds.GetRasterBand(1)
+        class_names = self.class_names
+        if class_names:
+            # In the file itself for the legend in QGIS, and as category names for other software
+            dst_ds.SetMetadataItem(CLASS_NAMES_KEY, json.dumps(class_names))
+            out.SetCategoryNames([class_names.get(number, "") for number in range(max(class_names) + 1)])
 
         nClass = len(model.classes_)
         if confidenceMapPerClass and classifier == "GMM":
@@ -3891,6 +3931,7 @@ def rasterize(
     raster_path: Optional[str] = None,
     shapefile_path: Optional[str] = None,
     class_field: Optional[str] = None,
+    class_numbers: Optional[Dict[str, int]] = None,
 ) -> str:
     """Rasterize vector data to match raster extent and resolution.
 
@@ -3902,6 +3943,8 @@ def rasterize(
         Vector shapefile path
     class_field : str
         Attribute field to rasterize
+    class_numbers : dict, optional
+        Number to write for each class name, when the field holds text
 
     Returns
     -------
@@ -3920,7 +3963,14 @@ def rasterize(
     os.close(fd)
 
     data, dst_ds, shp, lyr = None, None, None, None
+    numbered_folder = None
     try:
+        if class_numbers:
+            numbered_folder = tempfile.mkdtemp(prefix="dzetsaka_classes_")
+            numbered_path = os.path.join(numbered_folder, "classes.gpkg")
+            dataraster.write_class_numbers(shapefile_path, class_field, class_numbers, numbered_path)
+            shapefile_path, class_field = numbered_path, "class_number"
+
         data = gdal.Open(raster_path, gdal.GA_ReadOnly)
         if data is None:
             raise RuntimeError(f"Cannot open raster: {raster_path}")
@@ -3953,5 +4003,7 @@ def rasterize(
     finally:
         # Ensure GDAL objects are properly closed
         data, dst_ds, shp, lyr = None, None, None, None  # noqa: F841
+        if numbered_folder:
+            shutil.rmtree(numbered_folder, ignore_errors=True)
 
     return filename

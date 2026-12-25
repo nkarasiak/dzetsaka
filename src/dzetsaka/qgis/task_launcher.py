@@ -9,6 +9,7 @@ from pathlib import Path
 from qgis.core import QgsApplication, QgsTask
 from qgis.PyQt.QtWidgets import QMessageBox
 
+from dzetsaka.qgis.class_legend import show_class_names
 from dzetsaka.qgis.task_runner import ClassificationTask
 
 
@@ -101,7 +102,7 @@ def start_classification_task(
             duration_str = f"{secs // 60}m {secs % 60}s"
 
         def _add_layers():
-            plugin.iface.addRasterLayer(out_raster)
+            show_class_names(plugin.iface.addRasterLayer(out_raster))
             if out_confidence:
                 plugin.iface.addRasterLayer(out_confidence)
             plugin._active_classification_task = None

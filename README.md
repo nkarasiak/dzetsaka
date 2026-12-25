@@ -17,7 +17,7 @@ Two inputs are enough:
 - a **raster**
 - a **vector layer** holding your ROI (Region Of Interest): shapefile, GeoPackage, scratch layer...
 
-The layer needs a field with class numbers above 0 (1, 3, 4...). Text labels will not work.
+The layer needs a field with the class of each polygon: a name (forest, water...) or a number above 0 (1, 3, 4...).
 
 Most algorithms need scikit-learn. GMM runs without it. You can [download samples](https://github.com/lennepkade/dzetsaka/archive/docs.zip) to try the plugin on real data.
 

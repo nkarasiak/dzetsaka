@@ -18,14 +18,14 @@ Welcome to dzetsaka! This guide will help you get started with remote sensing im
 
 1. **Load your data** into QGIS:
    - Raster layer (satellite/aerial image)
-   - Vector layer with training polygons (each polygon labeled with a class number)
+   - Vector layer with training polygons (each polygon labeled with a class name or number)
 
 2. **Open dzetsaka**: `Plugins → dzetsaka → Classification tool`
 
 3. **Configure**:
    - Input raster: Select your image
    - Training layer: Select your vector file
-   - Field: Select column with class numbers (e.g., 1=forest, 2=water, 3=urban)
+   - Field: Select the column with the classes: names (forest, water, urban) or numbers above 0
    - Algorithm: Choose "Random Forest" (good default)
    - Output raster: Choose save location
 
@@ -36,8 +36,10 @@ Welcome to dzetsaka! This guide will help you get started with remote sensing im
 The dzetsaka panel holds everything:
 
 - **Image** and **Training data**: layers of the project, or files opened with "…"
-- **Class field**: the field with the class numbers. The number of classes is written below it, and **List…** shows
+- **Class field**: the field with the class names or numbers. The number of classes is written below it, and **List…** shows
   every class with its number of polygons. ⚠ marks the classes with too little data to check their accuracy
+  - With names, dzetsaka numbers the classes from 1 in alphabetical order. The map holds the numbers; the names are
+    in its legend, in the report and in the saved model, so they also show on other images classified with it
 - **Algorithm**: one of the 11 algorithms, or **Use a saved model…**
 - **Save map as**: leave it empty for a temporary file
 - **Accuracy report**: keeps part of the training data aside to check the result

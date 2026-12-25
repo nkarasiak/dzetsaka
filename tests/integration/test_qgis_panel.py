@@ -14,7 +14,7 @@ if not hasattr(qgis_core, "QgsApplication"):
 pytest.importorskip("sklearn")
 
 from qgis.core import QgsFeature, QgsProject, QgsRasterLayer, QgsVectorLayer  # noqa: E402
-from test_pipeline_real_data import make_polygons, make_raster, train  # noqa: E402
+from test_pipeline_real_data import classify, make_polygons, make_raster, train  # noqa: E402
 
 pytestmark = [pytest.mark.qgis, pytest.mark.usefixtures("qgis_app", "no_popup")]
 
@@ -110,15 +110,82 @@ def test_a_class_with_one_polygon_opens_no_popup(tmp_path, data):
     assert plugin._start_classification_task.call_args.kwargs["extra_params"]["CV_MODE"] == "POLYGON_GROUP"
 
 
-def test_text_field_is_refused_in_the_panel(tmp_path, panel):
+def test_class_names_can_be_used(tmp_path, panel):
+    from dzetsaka.ui.class_list_dialog import ClassListDialog
+
     QgsProject.instance().addMapLayer(QgsRasterLayer(make_raster(tmp_path / "image.tif"), "image"))
-    layer = QgsVectorLayer(make_polygons(tmp_path / "t.gpkg", field="name", text=True), "training", "ogr")
+    layer = QgsVectorLayer(make_polygons(tmp_path / "t.gpkg", text=True, counts=(4, 4, 1)), "training", "ogr")
     QgsProject.instance().addMapLayer(layer)
     panel._raster_combo.setCurrentIndex(1)
     panel._vector_combo.setLayer(layer)
-    panel.classFieldCombo.setCurrentText("name")
-    assert "text" in panel.fieldStatusLabel.text()
-    assert not panel.runButton.isEnabled()
+    assert panel.classFieldCombo.currentText() == "Class"  # not "fid"
+    assert panel.fieldStatusLabel.text() == "3 classes\n⚠ 1 too small"
+    assert panel.runButton.isEnabled()
+
+    table = ClassListDialog(panel._class_counts, "polygons", panel).table
+    assert [table.item(row, 0).text() for row in range(3)] == ["field", "water", "wood"]
+    table.sortByColumn(1, 0)
+    assert table.item(0, 0).text() == "field"
+
+
+@pytest.mark.parametrize(
+    "values, classes",
+    [
+        (["b", "a ", "a", "", None], {"a": 2, "b": 1}),
+        (["1", "2", "2", "0"], {1: 1, 2: 2}),  # numbers written as text
+        (["1", "x"], {"1": 1, "x": 1}),
+    ],
+)
+def test_classes_of_a_text_field(panel, values, classes):
+    layer = QgsVectorLayer("Point?field=c:string", "", "memory")
+    for value in values:
+        feature = QgsFeature(layer.fields())
+        feature["c"] = value
+        layer.dataProvider().addFeature(feature)
+    assert panel._count_classes(layer, "c") == ("", classes)
+
+
+@pytest.mark.parametrize(
+    "fields, expected",
+    [
+        ("fid:integer,name:string", "name"),
+        ("fid:integer,area:double,classname:string", "classname"),
+        ("name:string,class:integer", "class"),
+        ("class:date,value:integer", "value"),
+        ("fid:integer,area:double,CODE:double", "CODE"),
+    ],
+)
+def test_class_field_is_guessed(panel, fields, expected):
+    layer = QgsVectorLayer("Point?" + "&".join(f"field={field}" for field in fields.split(",")), "", "memory")
+    assert panel._guess_class_field(list(layer.fields())) == expected
+
+
+def test_dates_are_refused(panel):
+    from qgis.PyQt.QtCore import QDate
+
+    layer = QgsVectorLayer("Point?field=d:date", "", "memory")
+    feature = QgsFeature(layer.fields())
+    feature["d"] = QDate(2024, 1, 1)
+    layer.dataProvider().addFeature(feature)
+    assert "cannot be used" in panel._count_classes(layer, "d")[0]
+
+
+def test_legend_shows_the_class_names(tmp_path):
+    from dzetsaka.qgis.class_legend import show_class_names
+
+    raster = make_raster(tmp_path / "image.tif")
+    for text in (True, False):
+        train(raster, make_polygons(tmp_path / f"{text}.gpkg", text=text), tmp_path / "a.model")
+        classify(raster, tmp_path / "a.model", tmp_path / f"{text}.tif")
+        layer = QgsRasterLayer(str(tmp_path / f"{text}.tif"), "map")
+        before = layer.renderer().type()
+        show_class_names(layer)
+        if text:
+            classes = layer.renderer().classes()
+            assert [(c.value, c.label) for c in classes] == [(1, "field"), (2, "water"), (3, "wood")]
+            assert len({c.color.name() for c in classes}) == 3
+        else:
+            assert layer.renderer().type() == before
 
 
 def test_scratch_layer_is_saved_for_the_pipeline(data, panel):

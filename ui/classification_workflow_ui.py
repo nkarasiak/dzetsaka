@@ -2291,7 +2291,7 @@ class QuickClassificationPanel(QWidget):
         self._training_label = self._add_row(form, 1, "Training data", self._vector_combo, self.vectorBrowse)
 
         self.classFieldCombo = QComboBox()
-        self.classFieldCombo.setToolTip("Field that holds the class number of each polygon: 1, 2, 3…")
+        self.classFieldCombo.setToolTip("Field that holds the class of each polygon: a name (forest, water…) or a number (1, 2, 3…)")
         self._field_label = self._add_row(form, 2, "Class field", self.classFieldCombo)
 
         self.fieldStatusLabel = QLabel("")
@@ -2594,7 +2594,7 @@ class QuickClassificationPanel(QWidget):
     @classmethod
     def _guess_class_field(cls, fields):
         # type: (List[object]) -> str
-        """Return the field that most likely holds the class numbers."""
+        """Return the field that most likely holds the classes."""
 
         def rank(field):
             name = field.name().lower()
@@ -2604,7 +2604,14 @@ class QuickClassificationPanel(QWidget):
                 by_name = 50
             else:
                 by_name = 200 if name in cls._ID_FIELD_NAMES else 100
-            return (not field.isNumeric(), by_name)
+            type_name = field.typeName().lower()
+            if "int" in type_name:
+                kind = 0
+            elif any(word in type_name for word in ("string", "text", "char")):
+                kind = 1
+            else:
+                kind = 2 if field.isNumeric() else 3  # measures are seldom classes, dates never
+            return (kind == 3, by_name // 100, kind, by_name)
 
         return min(fields, key=rank).name() if fields else ""
 
@@ -2624,28 +2631,37 @@ class QuickClassificationPanel(QWidget):
     @classmethod
     def _count_classes(cls, layer, name):
         # type: (object, str) -> Tuple[str, Counter]
-        """Return ``(error, number of features of each class)`` for a field."""
+        """Return ``(error, number of features of each class)`` for a field of names or numbers."""
+        from dzetsaka.infrastructure.geo.vector_split import number_text_classes
         from qgis.core import QgsFeatureRequest
 
         request = QgsFeatureRequest()
         request.setFlags(getattr(QgsFeatureRequest, "Flag", QgsFeatureRequest).NoGeometry)
         request.setSubsetOfAttributes([name], layer.fields())
         request.setLimit(cls._MAX_FEATURES_SUMMARIZED)
-        counts = Counter()  # type: Counter
+        values = Counter()  # type: Counter
         for feature in layer.getFeatures(request):
             value = feature[name]
+            if isinstance(value, str):
+                value = value.strip()
             if value is None or str(value) in ("", "NULL"):
                 continue
-            try:
+            if not isinstance(value, (str, int, float)):
+                return "This field cannot be used. Choose one with class names or numbers.", Counter()
+            values[value] += 1
+
+        counts = Counter()  # type: Counter
+        if values and all(isinstance(value, str) for value in values) and number_text_classes(values):
+            counts = values
+        else:
+            for value, count in values.items():
                 number = float(value)
-            except (TypeError, ValueError):
-                return "This field holds text. Choose a field with class numbers (1, 2, 3…).", Counter()
-            if number != int(number) or not 0 <= number <= 65535:
-                return f"Classes must be whole numbers from 1 to 65535. Found {value}.", Counter()
-            if number:  # 0 means "no class"
-                counts[int(number)] += 1
+                if not number.is_integer() or not 0 <= number <= 65535:
+                    return f"Classes must be names, or whole numbers from 1 to 65535. Found {value}.", Counter()
+                if number:  # 0 means "no class"
+                    counts[int(number)] += count
         if not counts:
-            return "This field has no class number.", counts
+            return "This field has no class: it is empty.", counts
         if len(counts) == 1:
             return "Only one class found. At least two are needed.", counts
         return "", counts
@@ -2832,9 +2848,9 @@ class QuickClassificationPanel(QWidget):
             return "Choose the image to classify."
         if not self._uses_saved_model():
             if self._vector_combo.currentLayer() is None:
-                return "Choose the training data: polygons with a class number."
+                return "Choose the training data: polygons with a class name or number."
             if not self.classFieldCombo.currentText():
-                return "The training data has no field. Add one with class numbers (1, 2, 3…)."
+                return "The training data has no field. Add one with the class of each polygon."
             if self._field_error:
                 return "Choose another class field."
         output = self._output_path()

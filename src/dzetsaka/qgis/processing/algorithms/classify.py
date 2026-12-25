@@ -15,6 +15,7 @@ from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtGui import QIcon
 
 from dzetsaka.application.use_cases.classify_raster import run_classification
+from dzetsaka.qgis.class_legend import CLASS_LEGEND
 from dzetsaka.qgis.logging import QgisLogger
 from dzetsaka.qgis.processing import metadata_helpers
 
@@ -83,6 +84,9 @@ class ClassifyAlgorithm(QgsProcessingAlgorithm):
                 return {}
             if result is None:
                 raise QgsProcessingException("The classification did not complete. Check the QGIS log for details.")
+
+            if context.willLoadLayerOnCompletion(output_raster):
+                context.layerToLoadOnCompletionDetails(output_raster).setPostProcessor(CLASS_LEGEND)
 
             outputs = {self.OUTPUT_RASTER: output_raster}
             if confidence_raster:

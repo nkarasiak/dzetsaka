@@ -31,6 +31,7 @@ from qgis.PyQt.QtWidgets import (
 )
 
 from dzetsaka.infrastructure.ui.status_bar_feedback import show_batch_classification_completed
+from dzetsaka.qgis.class_legend import show_class_names
 from dzetsaka.qgis.task_runner import ClassificationTask
 
 RASTER_SUFFIXES = {".tif", ".tiff", ".vrt", ".img", ".jp2"}
@@ -311,6 +312,7 @@ class BatchClassificationDialog(QDialog):
             if self.add_to_map_check.isChecked():
                 layer = QgsRasterLayer(output, Path(output).stem)
                 if layer.isValid():
+                    show_class_names(layer)
                     QgsProject.instance().addMapLayer(layer)
         self._classify_next()
 

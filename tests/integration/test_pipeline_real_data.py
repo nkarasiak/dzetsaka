@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import csv
+import json
+import pickle
 
 import numpy as np
 import pytest
@@ -44,8 +46,11 @@ def make_raster(path, dtype=gdal.GDT_Float32, nodata=None, first_rows=None, nois
     return str(path)
 
 
-def make_polygons(path, field="Class", layers=("training",), counts=(4, 4, 4), text=False):
-    """Draw ``counts[i]`` polygons of 5x5 pixels in the stripe of class ``i + 1``, in the last layer."""
+def make_polygons(path, field="Class", layers=("training",), counts=(4, 4, 4), text=False, names=NAMES):
+    """Draw ``counts[i]`` polygons of 5x5 pixels in the stripe of class ``i + 1``, in the last layer.
+
+    With ``text``, the class is written as its name in ``names``.
+    """
     dataset = ogr.GetDriverByName("GPKG").CreateDataSource(str(path))
     for name in layers:
         layer = dataset.CreateLayer(name, _srs(), ogr.wkbPolygon)
@@ -55,7 +60,7 @@ def make_polygons(path, field="Class", layers=("training",), counts=(4, 4, 4), t
             left, top = index * WIDTH + 2 + 8 * (number % 2), 2 + 9 * (number // 2)
             x, y = 500000 + 10 * left, 4600000 - 10 * top
             feature = ogr.Feature(layer.GetLayerDefn())
-            feature.SetField(field, NAMES[index + 1] if text else index + 1)
+            feature.SetField(field, names[index + 1] if text else index + 1)
             feature.SetGeometry(
                 ogr.CreateGeometryFromWkt(f"POLYGON(({x} {y},{x + 50} {y},{x + 50} {y - 50},{x} {y - 50},{x} {y}))")
             )
@@ -121,10 +126,77 @@ def test_second_layer_of_a_geopackage(tmp_path):
 @pytest.mark.parametrize("text", [True, False])
 def test_unusable_training_data_is_explained(tmp_path, text):
     raster = make_raster(tmp_path / "image.tif")
-    vector = make_polygons(tmp_path / "training.gpkg", text=text, counts=(4, 4, 4) if text else (4, 0, 0))
-    with pytest.raises(pipeline.InputDataError, match="must hold class numbers" if text else "Only one class"):
+    vector = make_polygons(tmp_path / "training.gpkg", text=text, counts=(4, 0, 0))
+    with pytest.raises(pipeline.InputDataError, match=r"Only one class \(wood\)" if text else r"Only one class \(1\)"):
         train(raster, vector, tmp_path / "knn.model")
     assert not (tmp_path / "knn.model").exists()
+
+
+# Numbered in alphabetical order: "$" < "é". The stray spaces are not part of the name.
+AWKWARD_NAMES = {1: "wood, old", 2: " Water <$5 & $6>", 3: "éboulis "}
+AWKWARD_NUMBERS = {"Water <$5 & $6>": 1, "wood, old": 2, "éboulis": 3}
+
+
+@pytest.mark.parametrize("classifier", ["GMM", "KNN", "SVM"])
+def test_class_names_are_kept_from_the_training_to_the_map(tmp_path, classifier):
+    raster = make_raster(tmp_path / "image.tif")
+    vector = make_polygons(tmp_path / "training.gpkg", text=True, names=AWKWARD_NAMES)
+    report = tmp_path / "report"
+    extra = {"GENERATE_REPORT_BUNDLE": True, "REPORT_OUTPUT_DIR": str(report), "OPEN_REPORT_IN_BROWSER": False}
+    extra["CV_MODE"] = "POLYGON_GROUP"
+    model = train(raster, vector, tmp_path / "a.model", classifier, split=50, extra=extra, matrix=tmp_path / "m.csv")
+    assert model.class_numbers == AWKWARD_NUMBERS
+
+    classify(raster, tmp_path / "a.model", tmp_path / "map.tif")
+    result, _ = read(tmp_path / "map.tif")
+    expected = np.array([2, 1, 3])[np.arange(SIZE) // WIDTH]
+    assert (result == expected).mean() > 0.95
+    saved = json.loads(gdal.Open(str(tmp_path / "map.tif")).GetMetadataItem(pipeline.CLASS_NAMES_KEY))
+    assert saved == {str(number): name for name, number in AWKWARD_NUMBERS.items()}
+
+    with open(report / "per_class_metrics.csv", encoding="utf-8", newline="") as handle:
+        assert [row["class_name"] for row in csv.DictReader(handle)] == list(AWKWARD_NUMBERS)
+    with open(report / "confusion_matrix_labeled.csv", encoding="utf-8", newline="") as handle:
+        assert next(csv.reader(handle)) == ["true/pred", *AWKWARD_NUMBERS]
+    assert "éboulis" in (report / "classification_report.html").read_text(encoding="utf-8")
+    assert "2=wood, old" in (tmp_path / "m.csv").read_text(encoding="utf-8")
+    assert np.loadtxt(tmp_path / "m.csv", delimiter=",").shape == (3, 3)
+
+
+def test_a_map_of_numbers_does_not_keep_the_names_of_the_map_it_replaces(tmp_path):
+    raster = make_raster(tmp_path / "image.tif")
+    for text in (True, False):
+        vector = make_polygons(tmp_path / f"{text}.gpkg", text=text)
+        train(raster, vector, tmp_path / "a.model")
+        classify(raster, tmp_path / "a.model", tmp_path / "map.tif")
+        names = gdal.Open(str(tmp_path / "map.tif")).GetMetadataItem(pipeline.CLASS_NAMES_KEY)
+        assert bool(names) == text
+        assert (tmp_path / "map.tif.aux.xml").exists() == text
+        with open(tmp_path / "a.model", "rb") as handle:
+            assert len(pickle.load(handle)) == (5 if text else 4)  # still readable by older versions
+
+
+def test_validation_layer_shares_the_numbers_of_the_class_names(tmp_path):
+    """The validation layer lacks the first class: numbered alone, the others would be shifted."""
+    raster = make_raster(tmp_path / "image.tif")
+    names = {1: "a", 2: "b", 3: "c"}
+    training = make_polygons(tmp_path / "training.gpkg", text=True, names=names)
+    checking = make_polygons(tmp_path / "checking.gpkg", text=True, names=names, counts=(0, 4, 4))
+    train(raster, training, tmp_path / "a.model", split=checking, matrix=tmp_path / "m.csv")
+    matrix = np.loadtxt(tmp_path / "m.csv", delimiter=",", ndmin=2)
+    assert np.trace(matrix) / matrix.sum() > 0.95
+
+    numbers = make_polygons(tmp_path / "numbers.gpkg")
+    with pytest.raises(pipeline.InputDataError, match="names in one layer and numbers in the other"):
+        train(raster, training, tmp_path / "a.model", split=numbers)
+
+
+def test_numbers_written_as_text_are_used_as_numbers(tmp_path):
+    raster = make_raster(tmp_path / "image.tif")
+    vector = make_polygons(tmp_path / "training.gpkg", text=True, names={1: "10", 2: "20", 3: "300"})
+    model = train(raster, vector, tmp_path / "a.model")
+    assert model.class_numbers == {}
+    assert set(model.model.classes_) == {10, 20, 300}
 
 
 def test_smote_does_not_touch_the_validation_samples(tmp_path):
@@ -266,3 +338,32 @@ def test_nested_cv_scores_every_fold(tmp_path):
     write_results_csv(results, str(tmp_path / "scores.csv"))
     rows = list(csv.reader((tmp_path / "scores.csv").open()))
     assert [row[0] for row in rows] == ["fold", "1", "2", "3", "4", "mean", "std"]
+
+
+def test_nested_cv_with_class_names(tmp_path):
+    from dzetsaka.scripts.validation.pipeline_nested_cv import evaluate_nested_cv
+
+    results = evaluate_nested_cv(
+        raster_path=make_raster(tmp_path / "image.tif"),
+        vector_path=make_polygons(tmp_path / "training.gpkg", text=True),
+        class_field="Class",
+        classifier="KNN",
+        inner_cv=2,
+        outer_cv=2,
+    )
+    assert set(results["class_counts"]) == set(NAMES.values())
+    assert all(fold["accuracy"] > 0.9 for fold in results["folds"])
+
+
+@pytest.mark.parametrize("classifier", ["GMM", "KNN", "RF"])
+def test_band_importance_of_any_saved_model(tmp_path, classifier):
+    pytest.importorskip("shap")
+    from dzetsaka.scripts.explainability.shap_explainer import ModelExplainer
+
+    raster = make_raster(tmp_path / "image.tif")
+    model = train(raster, make_polygons(tmp_path / "training.gpkg"), tmp_path / "a.model", classifier)
+    ModelExplainer(model=model.model, feature_names=["a", "b", "c"]).create_importance_raster(
+        raster_path=raster, output_path=str(tmp_path / "out.tif"), sample_size=20, scaling=(model.M, model.m)
+    )
+    result, _ = read(tmp_path / "out.tif")
+    assert result.shape[0] == 3 and result.max() > 0

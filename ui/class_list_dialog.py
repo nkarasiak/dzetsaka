@@ -24,7 +24,7 @@ class ClassListDialog(QDialog):
         Parameters
         ----------
         counts : dict
-            Number of features of each class number.
+            Number of features of each class. Classes are all numbers, or all names.
         noun : str
             What the features are, in the plural: "polygons", "points"...
         """
@@ -44,14 +44,17 @@ class ClassListDialog(QDialog):
         self.table.setEditTriggers(getattr(QAbstractItemView, "EditTrigger", QAbstractItemView).NoEditTriggers)
         self.table.setSelectionBehavior(getattr(QAbstractItemView, "SelectionBehavior", QAbstractItemView).SelectRows)
         self.table.setAlternatingRowColors(True)
-        self.table.horizontalHeader().setSectionResizeMode(
-            getattr(QHeaderView, "ResizeMode", QHeaderView).Stretch
-        )
+        resize_mode = getattr(QHeaderView, "ResizeMode", QHeaderView)
+        named = any(isinstance(name, str) for name in counts)
+        self.table.horizontalHeader().setSectionResizeMode(resize_mode.Stretch)
+        if named:  # leave the room to the names
+            for column in (1, 2):
+                self.table.horizontalHeader().setSectionResizeMode(column, resize_mode.ResizeToContents)
         total = sum(counts.values())
         summary = QLabel(f"{len(counts)} classes, {total} {noun}")
         layout.insertWidget(0, summary)
-        for row, (number, count) in enumerate(sorted(counts.items())):
-            self._set_cell(row, 0, number)
+        for row, (name, count) in enumerate(counts.items()):
+            self._set_cell(row, 0, name)
             self._set_cell(row, 1, count, "⚠ " if count == 1 else "")
             self._set_cell(row, 2, round(100 * count / total, 1), suffix=" %")
         self.table.setSortingEnabled(True)
@@ -62,17 +65,21 @@ class ClassListDialog(QDialog):
         buttons = QDialogButtonBox(getattr(QDialogButtonBox, "StandardButton", QDialogButtonBox).Close)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
-        self.resize(320, min(560, 170 + 30 * len(counts)))
+        self.resize(420 if named else 320, min(560, 170 + 30 * len(counts)))
 
     def _set_cell(self, row, column, value, prefix="", suffix=""):
-        """Write a number that is sorted as a number, with text around it."""
-        item = _NumberItem(f"{prefix}{value}{suffix}")
+        """Write a value with text around it. Numbers are sorted as numbers, names alphabetically."""
+        item = _ValueItem(f"{prefix}{value}{suffix}")
         item.value = value
-        item.setTextAlignment(getattr(Qt, "AlignmentFlag", Qt).AlignCenter)
+        if isinstance(value, str):
+            item.value = value.casefold()
+            item.setToolTip(value)  # long names are cut
+        else:
+            item.setTextAlignment(getattr(Qt, "AlignmentFlag", Qt).AlignCenter)
         self.table.setItem(row, column, item)
 
 
-class _NumberItem(QTableWidgetItem):
+class _ValueItem(QTableWidgetItem):
     """Cell sorted by ``value`` rather than by its text."""
 
     value = 0

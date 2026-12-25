@@ -41,13 +41,16 @@ def evaluate_nested_cv(
     from sklearn.metrics import accuracy_score, f1_score
     from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 
-    X, y, groups = load_samples(raster_path, vector_path, class_field)
+    class_numbers = pipeline.dataraster.read_text_classes([vector_path], class_field)
+    names = {number: name for name, number in class_numbers.items()}
+    X, y, groups = load_samples(raster_path, vector_path, class_field, class_numbers)
     classes, counts = np.unique(y, return_counts=True)
     if len(classes) < 2:
         raise pipeline.InputDataError("At least two classes are needed.")
     if counts.min() < outer_cv:
+        rarest = int(classes[counts.argmin()])
         raise pipeline.InputDataError(
-            f"Class {classes[counts.argmin()]:g} has only {counts.min()} pixels: use fewer outer folds or add samples."
+            f"Class {names.get(rarest, rarest)} has only {counts.min()} pixels: use fewer outer folds or add samples."
         )
 
     by_polygon = all(len(np.unique(groups[y == cls])) >= outer_cv for cls in classes)
@@ -87,12 +90,15 @@ def evaluate_nested_cv(
     return {
         "folds": folds,
         "by_polygon": by_polygon,
-        "class_counts": {f"{cls:g}": int(count) for cls, count in zip(classes, counts)},
+        "class_counts": {str(names.get(int(cls), int(cls))): int(count) for cls, count in zip(classes, counts)},
     }
 
 
-def load_samples(raster_path: str, vector_path: str, class_field: str):
-    """Return ``(X, y, polygon number of each pixel)`` for the labelled pixels."""
+def load_samples(raster_path: str, vector_path: str, class_field: str, class_numbers: dict[str, int] | None = None):
+    """Return ``(X, y, polygon number of each pixel)`` for the labelled pixels.
+
+    ``class_numbers`` gives the number of each class name when the field holds text.
+    """
     import tempfile
     from pathlib import Path
 
@@ -115,7 +121,7 @@ def load_samples(raster_path: str, vector_path: str, class_field: str):
         numbered_layer.CommitTransaction()
         del copy, numbered_layer, numbered, layer, dataset
 
-        class_raster = pipeline.rasterize(raster_path, vector_path, class_field)
+        class_raster = pipeline.rasterize(raster_path, vector_path, class_field, class_numbers)
         polygon_raster = pipeline.rasterize(raster_path, numbered_path, "number")
         try:
             X, y, groups = dataraster.get_samples_from_roi(raster_path, class_raster, polygon_raster)

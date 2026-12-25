@@ -70,7 +70,7 @@ class SplitTrain(QgsProcessingAlgorithm):
         self.addParameter(
             QgsProcessingParameterField(
                 self.INPUT_COLUMN,
-                "Field (column must have classification number (e.g. '1' forest, '2' water...))",
+                "Class field: names (forest, water...) or numbers above 0",
                 parentLayerParameterName=self.INPUT_LAYER,
                 optional=False,
             ),
