@@ -61,13 +61,17 @@ def start_classification_task(
         from qgis.PyQt.QtCore import QTimer
 
         plugin._active_classification_task = None
+        if task.isCanceled():
+            plugin.log.info(f"[{success_prefix}] Cancelled by the user")
+            QTimer.singleShot(0, lambda: plugin.iface.messageBar().pushInfo("dzetsaka", "Classification cancelled."))
+            return
         config_info = plugin._get_debug_info()
         plugin.log.error(f"{title}: {message}")
         plugin.log.info("Configuration for issue reporting:")
         plugin.log.info(config_info)
 
         def _show():
-            if "Optuna" in title:
+            if task.user_error:
                 QMessageBox.warning(
                     plugin.iface.mainWindow(),
                     title,
@@ -141,4 +145,7 @@ def start_classification_task(
 
     plugin._active_classification_task = task
     QgsApplication.taskManager().addTask(task)
+    panel = getattr(plugin.dashboard_dock, "quickPanel", None)
+    if panel is not None:
+        panel.track_task(task)
     plugin.log.info(f"Task submitted to QGIS task manager: {description}")

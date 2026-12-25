@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from qgis.core import Qgis, QgsMessageLog
-from qgis.PyQt.QtCore import Qt
+from qgis.PyQt.QtCore import Qt, QThread
 from qgis.PyQt.QtWidgets import (
     QApplication,
     QDialog,
@@ -64,6 +64,12 @@ class QgisLogger(Logger):
         else:
             details = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
         self.error(f"{_format_message(message)}\n{details}")
+
+
+def _on_gui_thread() -> bool:
+    """Tell whether widgets may be created here. Doing it in a background task can crash QGIS."""
+    app = QApplication.instance()
+    return app is not None and QThread.currentThread() == app.thread()
 
 
 def _active_window() -> Any | None:
@@ -126,6 +132,9 @@ def _show_issue_popup(
     context: str | None,
     parent: Any | None,
 ) -> None:
+    if not _on_gui_thread():
+        # The message is already in the log, and the task reports its failure when it ends.
+        return
     template = build_issue_template(
         error_title=error_title,
         error_type=error_type,

@@ -8,6 +8,7 @@ import os
 
 from qgis.core import (
     QgsProcessingAlgorithm,
+    QgsProcessingException,
     QgsProcessingParameterEnum,
     QgsProcessingParameterField,
     QgsProcessingParameterFileDestination,
@@ -19,26 +20,9 @@ from qgis.PyQt.QtCore import QCoreApplication
 from qgis.PyQt.QtGui import QIcon
 
 from dzetsaka import classifier_config
-from dzetsaka.logging import show_error_dialog
+from dzetsaka.qgis.layer_sources import vector_layer_source
 from dzetsaka.qgis.processing import metadata_helpers
-
-# Try to import nested CV
-try:
-    from dzetsaka.scripts.validation.nested_cv import NestedCrossValidator
-
-    NESTED_CV_AVAILABLE = True
-except ImportError:
-    NESTED_CV_AVAILABLE = False
-    NestedCrossValidator = None
-
-# Try to import sampling
-try:
-    from dzetsaka.scripts.sampling import class_weights as _class_weights  # noqa: F401
-    from dzetsaka.scripts.sampling import smote_sampler as _smote_sampler  # noqa: F401
-
-    SAMPLING_AVAILABLE = True
-except ImportError:
-    SAMPLING_AVAILABLE = False
+from dzetsaka.scripts.validation.pipeline_nested_cv import evaluate_nested_cv, write_results_csv
 
 plugin_path = os.path.abspath(os.path.join(os.path.dirname(__file__), *([".."] * 7)))
 
@@ -85,10 +69,12 @@ This separation ensures test data is never used for tuning.
 
 <h3>Output</h3>
 CSV file with:
-- Per-fold accuracy scores
-- Mean and std of performance
-- Best hyperparameters per fold
-- Class distribution information
+- Accuracy and mean F1 score of each outer fold
+- Mean and standard deviation over the folds
+- Best hyperparameters of each fold
+
+Polygons are kept whole in the outer folds when every class has enough of them.
+Otherwise pixels are split at random, which gives optimistic scores.
 
 <h3>Performance Comparison</h3>
 <table>
@@ -194,69 +180,42 @@ CSV file with:
 
     def processAlgorithm(self, parameters, context, feedback):
         """Process the algorithm with given parameters."""
-        # Check nested CV availability
-        if not NESTED_CV_AVAILABLE:
-            feedback.reportError("Nested CV requires scikit-learn. Install with: pip install scikit-learn>=1.0.0")
-            show_error_dialog(
-                "dzetsaka Nested CV Error",
-                "Nested CV requires scikit-learn>=1.0.0. Install with pip install scikit-learn>=1.0.0.",
-            )
-            return {}
-
-        # Get parameters
-        self.parameterAsRasterLayer(parameters, self.INPUT_RASTER, context)
-        self.parameterAsVectorLayer(parameters, self.INPUT_LAYER, context)
-        self.parameterAsFields(parameters, self.INPUT_COLUMN, context)
-        classifier_idx = self.parameterAsEnums(parameters, self.TRAIN, context)
-        inner_cv = self.parameterAsInt(parameters, self.INNER_CV, context)
-        outer_cv = self.parameterAsInt(parameters, self.OUTER_CV, context)
-        use_smote = self.parameterAsEnums(parameters, self.USE_SMOTE, context)[0] == 1
-        use_class_weights = self.parameterAsEnums(parameters, self.USE_CLASS_WEIGHTS, context)[0] == 1
+        raster = self.parameterAsRasterLayer(parameters, self.INPUT_RASTER, context)
+        layer = self.parameterAsVectorLayer(parameters, self.INPUT_LAYER, context)
+        class_field = self.parameterAsFields(parameters, self.INPUT_COLUMN, context)[0]
+        classifier_code = self.TRAIN_ALGORITHMS_CODE[self.parameterAsEnum(parameters, self.TRAIN, context)]
         output_path = self.parameterAsFileOutput(parameters, self.OUTPUT_RESULTS, context)
 
-        # Get classifier code
-        classifier_code = self.TRAIN_ALGORITHMS_CODE[classifier_idx[0]]
-        feedback.pushInfo(f"Classifier: {classifier_code}")
-        feedback.pushInfo(f"Inner CV folds: {inner_cv}")
-        feedback.pushInfo(f"Outer CV folds: {outer_cv}")
-        feedback.pushInfo(f"SMOTE: {'Yes' if use_smote else 'No'}")
-        feedback.pushInfo(f"Class weights: {'Yes' if use_class_weights else 'No'}")
-
-        # Load data using classification_pipeline
         try:
-            from dzetsaka.scripts import classification_pipeline as _classification_pipeline  # noqa: F401
-
-            # Create a LearnModel instance just for data loading
-            feedback.pushInfo("Loading data...")
-            # Note: Full integration would use LearnModel's data loading
-            # This is a placeholder for the data extraction logic
-            feedback.pushInfo("Data loading requires full QGIS environment")
-            feedback.pushInfo("Please use LearnModel with USE_NESTED_CV=True instead")
-            feedback.pushInfo(f"Output path: {output_path}")
-
-        except ImportError as e:
-            feedback.reportError(f"Failed to import classification_pipeline: {e!s}")
-            show_error_dialog("dzetsaka Nested CV Error", f"Failed to import classification_pipeline: {e!s}")
+            results = evaluate_nested_cv(
+                raster_path=raster.source(),
+                vector_path=vector_layer_source(layer),
+                class_field=class_field,
+                classifier=classifier_code,
+                inner_cv=self.parameterAsInt(parameters, self.INNER_CV, context),
+                outer_cv=self.parameterAsInt(parameters, self.OUTER_CV, context),
+                extra_param={
+                    "USE_SMOTE": self.parameterAsEnum(parameters, self.USE_SMOTE, context) == 1,
+                    "USE_CLASS_WEIGHTS": self.parameterAsEnum(parameters, self.USE_CLASS_WEIGHTS, context) == 1,
+                },
+                feedback=feedback,
+            )
+        except Exception as exc:
+            raise QgsProcessingException(f"Nested cross-validation failed: {exc!s}") from exc
+        if feedback.isCanceled():
             return {}
 
-        # Log configuration
-        feedback.pushInfo("\n=== Nested CV Configuration ===")
-        feedback.pushInfo(f"Algorithm: {classifier_code}")
-        feedback.pushInfo(f"Inner folds: {inner_cv}")
-        feedback.pushInfo(f"Outer folds: {outer_cv}")
-        feedback.pushInfo(f"SMOTE enabled: {use_smote}")
-        feedback.pushInfo(f"Class weights: {use_class_weights}")
-        feedback.pushInfo("\nUse LearnModel API for full nested CV:")
-        feedback.pushInfo("  extraParam = {")
-        feedback.pushInfo('    "USE_NESTED_CV": True,')
-        feedback.pushInfo(f'    "NESTED_INNER_CV": {inner_cv},')
-        feedback.pushInfo(f'    "NESTED_OUTER_CV": {outer_cv},')
-        if use_smote:
-            feedback.pushInfo('    "USE_SMOTE": True,')
-        if use_class_weights:
-            feedback.pushInfo('    "USE_CLASS_WEIGHTS": True,')
-        feedback.pushInfo("  }")
-
+        write_results_csv(results, output_path)
+        counts = ", ".join(f"{cls}: {count}" for cls, count in results["class_counts"].items())
+        feedback.pushInfo(f"Pixels per class: {counts}")
+        if results["by_polygon"]:
+            feedback.pushInfo("Outer folds keep polygons whole.")
+        else:
+            feedback.pushWarning("Too few polygons per class to keep them whole: the scores are optimistic.")
+        for fold in results["folds"]:
+            feedback.pushInfo(f"Fold {fold['fold']}: accuracy {fold['accuracy']:.3f}, F1 {fold['f1_macro']:.3f}")
+        mean = sum(fold["accuracy"] for fold in results["folds"]) / len(results["folds"])
+        feedback.pushInfo(f"Mean accuracy: {mean:.3f}")
         return {self.OUTPUT_RESULTS: output_path}
 
     def tr(self, string):

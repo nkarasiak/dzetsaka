@@ -24,7 +24,8 @@ def load_config(gui) -> None:
             gui.firstInstallation = first_install_raw
         else:
             gui.firstInstallation = str(first_install_raw).strip().lower() in ("1", "true", "yes", "on")
-    except BaseException:
+    except Exception:
+        gui.firstInstallation = False
         gui.log.error("Failed to load plugin configuration")
         show_error_dialog(
             "dzetsaka Configuration Error",

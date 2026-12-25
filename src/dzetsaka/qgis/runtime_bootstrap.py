@@ -24,10 +24,13 @@ def initialize_runtime_state(gui, iface) -> None:
     gui.provider = DzetsakaProvider()
     gui.plugin_dir = str(Path(__file__).resolve().parents[3])
     gui.plugin_version = gui._read_plugin_version()
-    gui._auto_open_dashboard_on_init = True
+    gui._auto_open_dashboard_on_init = gui.firstInstallation
+    gui.settings.setValue("/dzetsaka/firstInstallation", False)
 
     gui.actions = []
     gui.menu = gui.tr("&dzetsaka")
     gui.pluginIsActive = False
     gui.dashboard_dock = None
+    gui.dashboard_toolbar_action = None
+    gui.batch_dialog = None
     gui._active_classification_task = None

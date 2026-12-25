@@ -1,10 +1,12 @@
 """Training Algorithm for dzetsaka."""
 
 import ast
+import importlib.util
 import os
 
 from qgis.core import (
     QgsProcessingAlgorithm,
+    QgsProcessingException,
     QgsProcessingParameterEnum,
     QgsProcessingParameterField,
     QgsProcessingParameterFileDestination,
@@ -20,10 +22,9 @@ from qgis.PyQt.QtGui import QIcon
 
 from dzetsaka import classifier_config
 from dzetsaka.application.use_cases.train_model import run_training
-from dzetsaka.logging import show_error_dialog
+from dzetsaka.qgis.layer_sources import vector_layer_source
 from dzetsaka.qgis.logging import QgisLogger
 from dzetsaka.qgis.processing import metadata_helpers
-from dzetsaka.scripts.function_dataraster import get_layer_source_path
 
 plugin_path = os.path.abspath(os.path.join(os.path.dirname(__file__), *([".."] * 7)))
 
@@ -113,7 +114,7 @@ class TrainAlgorithm(QgsProcessingAlgorithm):
                 self.tr("Pixels (%) to keep for validation."),
                 type=QgsProcessingParameterNumber.Integer,
                 minValue=0,
-                maxValue=100,
+                maxValue=99,
                 defaultValue=50,
             ),
         )
@@ -129,7 +130,7 @@ class TrainAlgorithm(QgsProcessingAlgorithm):
             QgsProcessingParameterFileDestination(
                 self.OUTPUT_MATRIX,
                 self.tr("Output confusion matrix"),
-                fileFilter="csv",
+                fileFilter="CSV (*.csv)",
             ),
         )  # ,
         # ext='csv'))
@@ -175,32 +176,25 @@ class TrainAlgorithm(QgsProcessingAlgorithm):
                         f"Expected a Python dictionary literal, e.g.: "
                         f"{{'n_estimators': [10, 50, 100], 'max_depth': [3, 5, 7]}}"
                     )
-                    feedback.reportError(error_msg)
-                    show_error_dialog("dzetsaka Train Error", error_msg)
-                    return {}
+                    raise QgsProcessingException(error_msg) from e
             else:
                 extra_param = None
 
-            if SELECTED_ALGORITHM == "RF" or SELECTED_ALGORITHM == "SVM" or SELECTED_ALGORITHM == "KNN":
-                import importlib.util
-
-                if importlib.util.find_spec("joblib") is None:
-                    error_msg = (
-                        "Missing dependency: joblib. "
-                        "Please install joblib package (e.g., pip install joblib or your system's package manager)"
-                    )
-                    feedback.reportError(error_msg)
-                    show_error_dialog("dzetsaka Train Error", error_msg)
-                    return {}
-                if importlib.util.find_spec("sklearn") is None:
-                    error_msg = "You need to install scikit-learn library and its dependencies"
-                    feedback.reportError(error_msg)
-                    show_error_dialog("dzetsaka Train Error", error_msg)
-                    return {}
+            required = {"XGB": ("sklearn", "xgboost"), "CB": ("sklearn", "catboost"), "GMM": ()}
+            missing = [
+                module
+                for module in required.get(SELECTED_ALGORITHM, ("sklearn",))
+                if importlib.util.find_spec(module) is None
+            ]
+            if missing:
+                names = ", ".join(missing).replace("sklearn", "scikit-learn")
+                raise QgsProcessingException(
+                    f"{SELECTED_ALGORITHM} needs {names}. Pick this algorithm in the dzetsaka panel to install it."
+                )
 
             run_training(
                 raster_path=INPUT_RASTER.source(),
-                vector_path=get_layer_source_path(INPUT_LAYER),
+                vector_path=vector_layer_source(INPUT_LAYER),
                 class_field=INPUT_COLUMN[0],
                 model_path=OUTPUT_MODEL,
                 split_config=SPLIT_PERCENT,
@@ -212,12 +206,12 @@ class TrainAlgorithm(QgsProcessingAlgorithm):
             )
             return {self.OUTPUT_MATRIX: OUTPUT_MATRIX, self.OUTPUT_MODEL: OUTPUT_MODEL}
 
+        except QgsProcessingException:
+            raise
         except Exception as e:
-            error_msg = f"Training failed: {e!s}"
-            feedback.reportError(error_msg)
+            # Raising is what marks the tool as failed; an empty result would look like a success.
             log.exception("Training algorithm failed", e)
-            show_error_dialog("dzetsaka Train Error", error_msg)
-            return {}
+            raise QgsProcessingException(f"Training failed: {e!s}") from e
 
     def tr(self, string):
         """Translate string using Qt's translation system."""
