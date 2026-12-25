@@ -54,7 +54,7 @@ def panel(qgis_app):
 
 def test_ready_as_soon_as_the_project_has_one_image_and_one_training_layer(data, panel):
     assert panel.classFieldCombo.currentText() == "Class"  # not "fid"
-    assert panel.fieldStatusLabel.text() == "3 classes: 1 (4), 2 (4), 3 (4)"
+    assert panel.fieldStatusLabel.text() == "3 classes"
     panel.runButton.click()
     config = panel.configs[0]
     assert config["raster"] == data.raster
@@ -63,11 +63,51 @@ def test_ready_as_soon_as_the_project_has_one_image_and_one_training_layer(data,
     assert config["extraParam"]["CV_MODE"] == "POLYGON_GROUP"
 
 
+@pytest.mark.parametrize("classes, small", [(3, 0), (200, 0), (200, 12)])
+def test_any_number_of_classes_fits_in_the_panel(panel, classes, small):
+    from dzetsaka.ui.class_list_dialog import ClassListDialog
+
+    counts = {number: 1 if number <= small else number for number in range(1, classes + 1)}
+    if not small:
+        counts[1] = 2
+    text = panel._summarize_classes(counts)
+    assert len(text) < 40
+    assert text == f"{classes} classes" + (f"\n⚠ {small} too small" if small else "")
+
+    table = ClassListDialog(counts, "polygons", panel).table
+    assert table.rowCount() == classes
+    table.sortByColumn(1, 1)  # descending: sorted as numbers, not as text
+    assert table.item(0, 0).text() == str(classes)
+
+
+def test_class_list_button_is_shown_with_the_classes(data, panel):
+    assert panel.classListButton.isVisibleTo(panel)
+    panel._vector_combo.setCurrentIndex(0)
+    panel._vector_combo.activated.emit(0)  # QGIS tells the panel about choices of the user only
+    assert not panel.classListButton.isVisibleTo(panel)
+
+
 def test_empty_project_says_what_to_do(panel):
     assert panel.statusLabel.text() == "Choose the image to classify."
     assert not panel.runButton.isEnabled()
     panel._emit_config()  # keyboard shortcut
     assert not panel.configs
+
+
+def test_a_class_with_one_polygon_opens_no_popup(tmp_path, data):
+    """The accuracy of the other classes is still checked on whole polygons."""
+    from dzetsaka.qgis.dashboard_execution import execute_dashboard_config
+
+    plugin = Mock()
+    plugin._validate_classification_request.return_value = True
+    plugin._ensure_classifier_runtime_ready.return_value = True
+    vector = make_polygons(tmp_path / "single.gpkg", counts=(4, 4, 1))
+    config = {"raster": data.raster, "vector": vector, "class_field": "Class", "classifier": "GMM"}
+    config.update(split_percent=75, output_raster=str(tmp_path / "map.tif"))
+    config["extraParam"] = {"CV_MODE": "POLYGON_GROUP", "GENERATE_REPORT_BUNDLE": True}
+    execute_dashboard_config(plugin, config)
+    plugin._show_github_issue_popup.assert_not_called()
+    assert plugin._start_classification_task.call_args.kwargs["extra_params"]["CV_MODE"] == "POLYGON_GROUP"
 
 
 def test_text_field_is_refused_in_the_panel(tmp_path, panel):

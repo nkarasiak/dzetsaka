@@ -163,6 +163,40 @@ def test_whole_polygons_are_held_out(tmp_path):
     np.testing.assert_array_equal(matrix.sum(axis=1), [25, 25, 25])  # one polygon of 25 pixels per class
 
 
+def test_every_class_with_one_polygon_is_explained(tmp_path):
+    raster = make_raster(tmp_path / "image.tif")
+    vector = make_polygons(tmp_path / "training.gpkg", counts=(1, 1, 1))
+    with pytest.raises(pipeline.InputDataError, match="at least two polygons per class"):
+        train(
+            raster,
+            vector,
+            tmp_path / "a.model",
+            split=75,
+            matrix=tmp_path / "c.csv",
+            extra={"CV_MODE": "POLYGON_GROUP"},
+        )
+
+
+@pytest.mark.parametrize("count", [4, 60])
+def test_report_adapts_to_the_number_of_classes(tmp_path, count):
+    rng = np.random.default_rng(0)
+    truth = np.repeat(np.arange(1, count), 20)  # the last class has no validation sample
+    predicted = np.where(rng.random(truth.size) < 0.8, truth, rng.integers(1, count + 1, truth.size))
+    matrix = np.zeros((count, count), dtype=int)
+    np.add.at(matrix, (truth - 1, predicted - 1), 1)
+    names = [str(number) for number in range(1, count + 1)]
+    support = matrix.sum(axis=1).tolist()
+    metrics = {f"{key}_per_class": [0.5] * count for key in ("precision", "recall", "f1")}
+    metrics.update(accuracy=0.8, f1_macro=0.8, f1_weighted=0.8, f1_micro=0.8, support_per_class=support)
+    pipeline._write_report_bundle(
+        str(tmp_path), matrix, list(range(1, count + 1)), names, metrics, config_meta={"algorithm": "GMM"}
+    )
+    page = (tmp_path / "classification_report.html").read_text(encoding="utf-8")
+    assert ("Most Frequent Confusions" in page) == (count == 60)
+    assert ("<svg class='pie-svg'" in page) == (count == 4)
+    assert "not checked" in page and "ratio inf" not in page
+
+
 def test_wrong_model_files_and_images_are_explained(tmp_path):
     raster = make_raster(tmp_path / "image.tif")
     (tmp_path / "empty.model").touch()

@@ -25,17 +25,10 @@ Running a classification can take 5-30 minutes depending on your settings. The Q
 
 ### How to access
 
-**Option 1: Before Classification (Proactive)**
-1. Open the dzetsaka dashboard or wizard
+1. Open the dzetsaka dashboard and unfold **More options**
 2. Select your training vector and class field
-3. Click the **"Check Data Quality"** button
+3. Click **"Check training data…"**
 4. Or press **`Ctrl+Shift+Q`** (keyboard shortcut)
-
-**Option 2: After Classification (Iterative Improvement)**
-1. After classification completes, open the **Results Explorer**
-2. In the **Quick Actions** section, click **"Check Training Data"**
-3. Review issues and improve your training data
-4. Re-run classification with improved data
 
 ### What it checks
 
@@ -183,47 +176,8 @@ Confidence maps show **how certain** the model is about each pixel's classificat
 ### How to enable
 
 **During Classification:**
-1. In Advanced Options, check **"Generate confidence map"**
+1. Under More options, check **"Confidence map"**
 2. Run classification
-
-**After Classification:**
-The Results Explorer automatically opens with a **Confidence** tab if a confidence map was created.
-
-### Understanding the Analysis
-
-#### Histogram
-
-The histogram shows the distribution of confidence values across all pixels:
-
-```
-     Pixel Count
-         │
-    6000 │     ▂▄█▆▃
-    4000 │   ▂█████▆▃
-    2000 │ ▁▄█████████▅▂
-       0 │─────────────────────
-         0%  20%  40%  60%  80%  100%
-                 Confidence
-
-         🔴 Low  🟡 Medium  🟢 High
-```
-
-#### Statistics Summary
-
-```
-Mean confidence:     76.3%
-Median confidence:   82.1%
-Std. deviation:      0.18
-
-Range:              12.5% - 99.8%
-25th percentile:    65.2%
-75th percentile:    89.7%
-
-Confidence Distribution:
-🔴 Low (<50%):      8.2% (12,450 pixels)
-🟡 Medium (50-80%): 31.5% (47,820 pixels)
-🟢 High (>80%):     60.3% (91,530 pixels)
-```
 
 ### Interpreting Confidence Values
 
@@ -248,13 +202,6 @@ Confidence Distribution:
 - ✅ Review and refine class definitions
 - ✅ Apply post-processing filters
 
-### Exporting Statistics
-
-Click **"Export Statistics..."** to save confidence metrics as CSV for:
-- Accuracy reporting
-- Before/after comparisons
-- Quality assurance documentation
-
 ---
 
 ## Keyboard Shortcuts
@@ -268,19 +215,10 @@ Power users can speed up their workflow with keyboard shortcuts:
 | `Ctrl+Shift+Q` | Check Data Quality |
 | `Ctrl+Return` | Run Classification |
 
-### Guided Wizard
-
-| Shortcut | Action |
-|----------|--------|
-| `Ctrl+Shift+Q` | Check Data Quality (any page) |
-| `Ctrl+Right` | Next page |
-| `Ctrl+Left` | Previous page |
-
 ### Tips
 
 - Tooltips show keyboard shortcuts when you hover over buttons
 - Shortcuts work even when button is disabled (will show error message)
-- Use shortcuts to navigate wizard without lifting hands from keyboard
 
 ---
 
@@ -302,10 +240,7 @@ dzetsaka v5.0 automatically adapts to your QGIS theme:
 
 ### What's themed
 
-- ✅ All dialogs (wizard, dashboard, batch, quality checker)
-- ✅ Results explorer
-- ✅ Welcome wizard
-- ✅ Matplotlib charts (confidence histograms, accuracy plots)
+- ✅ All dialogs (dashboard, batch, quality checker)
 
 ### Switching themes
 
@@ -335,7 +270,7 @@ Step 4: Press Ctrl+Shift+Q to check data quality
 Step 5: Review and fix any errors
 Step 6: Select raster and recipe
 Step 7: Press Ctrl+Return to run classification
-Step 8: Review results in Results Explorer
+Step 8: Review the accuracy report
 ```
 
 ### Example 2: Batch Time-Series Classification
@@ -356,12 +291,12 @@ Step 9: Review summary CSV when complete
 
 ```
 Step 1: Run initial classification
-Step 2: In Results Explorer, review confidence map
-Step 3: Identify low-confidence areas (red zones in histogram)
-Step 4: Click "Check Training Data" in Quick Actions
+Step 2: Look at the confidence map in QGIS
+Step 3: Identify low-confidence areas
+Step 4: Click "Check training data…" in the panel
 Step 5: Address identified issues (add samples, fix imbalance)
 Step 6: Re-run classification
-Step 7: Compare confidence histograms (should show improvement!)
+Step 7: Compare the confidence maps (should show improvement!)
 Step 8: Repeat until satisfied with accuracy and confidence
 ```
 
@@ -396,7 +331,7 @@ Step 8: Repeat until satisfied with accuracy and confidence
 
 ### Q: Do keyboard shortcuts work in all contexts?
 
-**A:** Keyboard shortcuts work when the corresponding dialog is active. For example, Ctrl+Shift+Q only works when the dashboard or wizard is open.
+**A:** Keyboard shortcuts work when the corresponding dialog is active. For example, Ctrl+Shift+Q only works when the dashboard is open.
 
 ---
 
@@ -448,7 +383,6 @@ print(f"Bands: {ds.RasterCount}")
 - ✨ Confidence Map Analysis
 - ✨ Keyboard Shortcuts
 - ✨ Automatic Dark Mode Support
-- ✨ Results Explorer enhancements
 - ✨ Validated input fields with real-time feedback
 - 🐛 100+ bug fixes and improvements
 

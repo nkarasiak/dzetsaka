@@ -10,13 +10,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - Dashboard panel redone: labelled fields (image, training data, class field, algorithm, output) and everything else under a closed "More options" group
 - The panel says what is missing or wrong next to the field, and "Run" stays disabled until it can work; pop-ups when choosing an algorithm, option or recipe are gone
-- The class field is guessed from its name and values (it was often `fid`), and the classes found are listed
+- The class field is guessed from its name and values (it was often `fid`), and the number of classes is shown, with a sortable list of every class one click away
 - Progress and Cancel are in the panel; cancelling stops within seconds and leaves no partial map
 - A saved model can be chosen directly in the algorithm list
 - The dashboard opens by itself after the first installation only, not at each QGIS start
 - Accuracy is checked on whole held-out polygons by default. It is usually lower, and more honest, than with pixels taken from the training polygons
 - Data problems (no overlap, text class field, wrong number of bands...) are explained in plain words instead of opening a bug report
 - Unclassified pixels are always 0 and declared as nodata (-9999 cannot be stored in the output raster)
+- Accuracy report readable with many classes: scrolling confusion matrix, list of the most frequent confusions, charts without numbers above 20 classes
+- A class with a single polygon no longer opens a pop-up, nor makes the accuracy of all classes be checked on pixels. It is marked in the panel, and "not checked" in the report
+
+### Removed
+- Screens that could no longer be opened: setup wizard, welcome wizard, recipe gallery, algorithm comparison, results explorer
 
 ### Fixed
 - Batch classification did not classify anything and reported success

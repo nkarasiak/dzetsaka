@@ -8,7 +8,7 @@ import pytest
 
 # Skip if QGIS environment is not available
 qtwidgets = pytest.importorskip("qgis.PyQt.QtWidgets")
-if not hasattr(qtwidgets, "QApplication"):
+if not getattr(qtwidgets, "__file__", None):  # other test files install a fake one
     pytest.skip("QGIS QtWidgets QApplication is unavailable", allow_module_level=True)
 QApplication = qtwidgets.QApplication
 

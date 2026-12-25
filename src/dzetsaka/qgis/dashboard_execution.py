@@ -5,8 +5,6 @@ from __future__ import annotations
 import os
 import tempfile
 
-from dzetsaka.qgis.spatial_validation import confirm_polygon_group_split
-
 
 def execute_dashboard_config(plugin, config) -> None:
     """Run training and classification driven by dashboard config dict."""
@@ -82,20 +80,6 @@ def execute_dashboard_config(plugin, config) -> None:
 
         if not matrix_path:
             split_percent = 100
-
-        cv_mode = str(extra_param.get("CV_MODE", "RANDOM_SPLIT")).upper()
-        if cv_mode == "POLYGON_GROUP" and matrix_path:
-            # Whole polygons are held out for the accuracy check, so each class needs at least two
-            proceed, fallback_to_random = confirm_polygon_group_split(
-                plugin.iface.mainWindow(),
-                vector_path=vector_path,
-                class_field=class_field,
-                log=plugin.log,
-            )
-            if not proceed:
-                return
-            if fallback_to_random:
-                extra_param["CV_MODE"] = "RANDOM_SPLIT"
 
         confidence_map = config.get("confidence_map", "") or None
         if confidence_map is True:  # asked for, without a file name: next to the map

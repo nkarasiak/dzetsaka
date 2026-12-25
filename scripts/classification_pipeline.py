@@ -752,21 +752,47 @@ def _write_report_bundle(
             )
         return sanitized
 
+    # Above this number of classes, charts are unreadable and tables say the same twice
+    many_classes = len(class_names) > 20
+
+    def _confusions_html_table(matrix: np.ndarray, names: List[str], limit: int = 15) -> str:
+        """List the pairs of classes that are confused most often."""
+        errors = matrix.astype(int).copy()
+        np.fill_diagonal(errors, 0)
+        totals = matrix.astype(int).sum(axis=1)
+        rows = []
+        for index in np.argsort(errors, axis=None, kind="stable")[::-1][:limit]:
+            i, j = np.unravel_index(index, errors.shape)
+            if errors[i, j] == 0:
+                break
+            rows.append(
+                f"<tr><td>{html.escape(str(names[i]))}</td><td>{html.escape(str(names[j]))}</td>"
+                f"<td>{errors[i, j]}</td><td>{100 * errors[i, j] / totals[i]:.1f}%</td></tr>"
+            )
+        if not rows:
+            return "<p>No confusion: every validation sample was classified correctly.</p>"
+        return (
+            "<table><thead><tr><th>Reference class</th><th>Classified as</th><th>Samples</th>"
+            "<th>Share of the reference class</th></tr></thead><tbody>" + "".join(rows) + "</tbody></table>"
+        )
+
     def _confusion_matrix_html_table(matrix: np.ndarray, names: List[str]) -> str:
         header_cells = "".join(f"<th>{html.escape(str(n))}</th>" for n in names)
         body_rows = []
         matrix_int = matrix.astype(int)
         for i, row in enumerate(matrix_int):
             label = html.escape(str(names[i]))
-            cells = "".join(f"<td>{int(v)}</td>" for v in row)
+            cells = "".join(
+                f"<td class='{'zero' if not v else 'ok' if i == j else 'error'}'>{int(v)}</td>" for j, v in enumerate(row)
+            )
             body_rows.append(f"<tr><th>{label}</th>{cells}</tr>")
         return (
-            "<table class='cm'>"
+            "<div class='scroll'><table class='cm'>"
             "<thead><tr><th>true/pred</th>"
             + header_cells
             + "</tr></thead><tbody>"
             + "".join(body_rows)
-            + "</tbody></table>"
+            + "</tbody></table></div>"
         )
 
     def _per_class_metrics_html_table(values: List[Any], names: List[str], metrics: Dict[str, Any]) -> str:
@@ -781,7 +807,9 @@ def _write_report_bundle(
             recall = metrics["recall_per_class"][i]
             f1 = metrics["f1_per_class"][i]
 
-            def metric_cell(value):
+            def metric_cell(value, checked=support > 0):
+                if not checked:
+                    return "<td class='muted'>not checked</td>"
                 color = (
                     COLOR_SUCCESS
                     if value >= ACCURACY_GOOD_THRESHOLD
@@ -938,29 +966,33 @@ def _write_report_bundle(
 
                 cm_df = pd.DataFrame(cm_int, index=class_names, columns=class_names)
                 # Real confusion matrix counts (no normalization), as requested.
-                sns.heatmap(cm_df, annot=True, fmt="g", ax=ax)
+                sns.heatmap(cm_df, annot=not many_classes, fmt="g", ax=ax)
             except Exception:
-                sns.heatmap(cm_int, annot=True, fmt="g", ax=ax)
+                sns.heatmap(cm_int, annot=not many_classes, fmt="g", ax=ax)
         except Exception:
             fig = plt.figure(figsize=(8, 6))
             ax = fig.add_subplot(111)
             im = ax.imshow(cm.astype(int), cmap="Blues")
             fig.colorbar(im, ax=ax)
-            for r in range(cm.shape[0]):
+            for r in range(0 if many_classes else cm.shape[0]):
                 for c in range(cm.shape[1]):
                     ax.text(c, r, str(int(cm[r, c])), ha="center", va="center", fontsize=8)
         ax.set_xlabel("Predicted")
         ax.set_ylabel("Reference")
-        ax.set_xticks(range(len(class_names)))
-        ax.set_yticks(range(len(class_names)))
-        ax.set_xticklabels(class_names, rotation=0, ha="center")
-        ax.set_yticklabels(class_names, rotation=0)
+        # seaborn draws cell i from i to i + 1, imshow centres it on i. Label at most 30 classes.
+        offset = 0.5 if min(ax.get_xlim()) >= 0 else 0
+        step = -(-len(class_names) // 30)
+        ticks = [index + offset for index in range(0, len(class_names), step)]
+        ax.set_xticks(ticks)
+        ax.set_yticks(ticks)
+        ax.set_xticklabels(class_names[::step], rotation=90 if many_classes else 0, ha="center")
+        ax.set_yticklabels(class_names[::step], rotation=0)
         fig.tight_layout()
         fig.savefig(heatmap_png, dpi=150)
         plt.close(fig)
 
         # Classification-report heatmap (precision/recall/F1)
-        if y_true is not None and y_pred is not None:
+        if y_true is not None and y_pred is not None and not many_classes:
             with contextlib.suppress(Exception):
                 import pandas as pd
                 from sklearn.metrics import classification_report as sk_classification_report
@@ -1186,7 +1218,7 @@ def _write_report_bundle(
         # Class distribution analysis
         support_per_class = summary_metrics.get("support_per_class", [])
         if support_per_class:
-            min_support = min(support_per_class)
+            min_support = min((n for n in support_per_class if n), default=0)  # classes that were checked
             max_support = max(support_per_class)
             imbalance_ratio = max_support / min_support if min_support > 0 else float("inf")
 
@@ -1315,6 +1347,10 @@ def _write_report_bundle(
             "td{text-align:center;}"
             "table.cm{margin:12px 0;}"
             "table.cm th{text-align:center;font-size:12px;}"
+            ".scroll{max-height:75vh;overflow:auto;border:1px solid var(--line);border-radius:8px;margin:12px 0;}"
+            ".scroll table.cm{margin:0;}.cm thead th{position:sticky;top:0;z-index:1;}"
+            ".cm tbody th{position:sticky;left:0;}.cm thead th:first-child{left:0;z-index:2;}"
+            ".cm .zero{color:#cbd5e1;}.cm .ok{background:#d1fae5;}.cm .error{background:#fee2e2;font-weight:600;}"
             "table.cm td{font-family:Consolas,Monaco,'Courier New',monospace;}"
             "pre{background:#0f172a;color:#e2e8f0;padding:16px;border-radius:8px;overflow-x:auto;"
             "border:1px solid #334155;font-size:12px;line-height:1.5;}"
@@ -1475,7 +1511,7 @@ def _write_report_bundle(
         handle.write("<h3>Class Imbalance Handling</h3>")
         support_per_class = summary_metrics.get("support_per_class", [])
         if support_per_class and len(support_per_class) > 1:
-            min_support = min(support_per_class)
+            min_support = min((n for n in support_per_class if n), default=0)  # classes that were checked
             max_support = max(support_per_class)
             imbalance_ratio = max_support / min_support if min_support > 0 else float("inf")
             if imbalance_ratio > 5:
@@ -1629,10 +1665,18 @@ def _write_report_bundle(
 
         handle.write("<div class='card'><h3>📈 Sample Distribution</h3>")
         handle.write(f"<p style='margin:8px 0;'><strong>Total samples:</strong> {total_samples:,}</p>")
-        handle.write(_class_distribution_html_table(class_values, class_names, support_per_class))
-        handle.write(_class_distribution_pie_svg(class_values, class_names, support_per_class))
+        if many_classes:
+            handle.write("<p>See the per-class metrics below for the samples of each class.</p>")
+        else:
+            handle.write(_class_distribution_html_table(class_values, class_names, support_per_class))
+            handle.write(_class_distribution_pie_svg(class_values, class_names, support_per_class))
         handle.write("</div>")
         handle.write("</div>")
+
+        if many_classes:
+            handle.write("<div class='section'><h2>Most Frequent Confusions</h2>")
+            handle.write(_confusions_html_table(cm, class_names))
+            handle.write("</div>")
 
         # Confusion Matrix
         handle.write("<div class='section'><h2>Confusion Matrix</h2>")
@@ -3315,7 +3359,11 @@ class LearnModel:
                 test_parts.append(rows[~in_train])
         test_idx = np.concatenate(test_parts)
         if test_idx.size == 0:
-            raise InputDataError("Not enough samples to hold some out for the accuracy check.")
+            raise InputDataError(
+                "Every class has a single training polygon, so none can be kept aside to check the accuracy.\n"
+                "Draw at least two polygons per class, hold out pixels instead of polygons, "
+                "or turn the accuracy report off."
+            )
         return np.concatenate(train_parts), test_idx
 
     @staticmethod

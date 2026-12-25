@@ -31,8 +31,8 @@ Key Features
 
 * **User-Friendly Interfaces**
 
-  - Classic dock widget for power users
-  - Modern wizard for guided workflows
+  - One compact panel, with less common options folded away
+  - Batch classification of many images
   - QGIS Processing Framework integration
 
 * **Advanced Features**
@@ -73,15 +73,12 @@ Quick Start
       #    - Training layer: Vector file with labeled polygons
       #    - Class field: Column containing class labels (1, 2, 3, etc.)
       # 4. Choose algorithm (e.g., Random Forest)
-      # 5. Click "Train & Classify"
+      # 5. Click "Run classification"
 
-3. **Using the Wizard**
+3. **Reusing a configuration**
 
-   For a guided experience:
-
-   - Click the "Wizard" button in the dzetsaka dock
-   - Follow the step-by-step interface
-   - Save your configuration as a recipe for reuse
+   Open "More options" in the panel, then "Manage…" next to "Recipe", to save,
+   import and export sets of options.
 
 User Guide
 ----------
